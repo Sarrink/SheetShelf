@@ -1,0 +1,14 @@
+sarrink.xyz {
+	redir /SheetShelf /SheetShelf/ 308
+
+	handle /SheetShelf/api/* {
+		uri strip_prefix /SheetShelf
+		reverse_proxy 127.0.0.1:8000
+	}
+
+	handle_path /SheetShelf/* {
+		root * /srv/sheetshelf/frontend/dist
+		try_files {path} /index.html
+		file_server
+	}
+}
