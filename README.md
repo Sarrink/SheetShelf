@@ -1,6 +1,6 @@
 # SheetShelf
 
-A cross-device sheet music library and PDF annotator inspired by Zotero and forScore, using **Google Drive** (`drive.file` scope) as your own storage backend, **IndexedDB** for offline caching, and **IMSLP** for automatic metadata lookup. Vibecoded for personal use.
+A cross-device sheet music library and PDF annotator inspired by Zotero and forScore, using **Google Drive** (`drive.file` scope) as your own storage backend, **IndexedDB** for offline caching, and **IMSLP** for automatic metadata lookup. Vibecoded for personal use. `https://sarrink.xyz/SheetShelf/`
 
 ## Project Structure
 
