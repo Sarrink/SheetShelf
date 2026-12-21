@@ -641,7 +641,7 @@ export function App() {
   }
 
   return (
-    <div className="min-h-screen bg-slate-50">
+    <div className="flex min-h-screen flex-col bg-slate-50">
       <Header
         view={view}
         onChangeView={(nextView) => {
@@ -663,7 +663,7 @@ export function App() {
         }}
       />
 
-      <main className="pb-16">
+      <main className="flex-1 pb-12">
         {view === "library" && (
           <LibraryView
             works={library.works}
@@ -708,6 +708,20 @@ export function App() {
           />
         )}
       </main>
+
+      <footer className="border-t border-slate-200 bg-white px-4 py-4 text-center text-xs text-slate-500">
+        <span>
+          SheetShelf — Sheet music library &amp; annotator. Your files stay in
+          your browser and Google Drive.
+        </span>{" "}
+        <span aria-hidden="true">·</span>{" "}
+        <a
+          href={`${import.meta.env.BASE_URL}privacy.html`}
+          className="font-medium text-slate-700 underline underline-offset-2 hover:text-slate-900"
+        >
+          Privacy Policy
+        </a>
+      </footer>
 
       {toast && (
         <div className="fixed bottom-5 right-5 z-50 rounded-xl bg-slate-900 px-4 py-2.5 text-sm text-white shadow-lg">
