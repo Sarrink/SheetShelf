@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { getStroke } from "perfect-freehand";
 import type {
   AnnotationTool,
@@ -51,11 +51,19 @@ function distanceToSegment(
   const dx = x2 - x1;
   const dy = y2 - y1;
   if (dx === 0 && dy === 0) return Math.hypot(px - x1, py - y1);
-  const t = Math.max(0, Math.min(1, ((px - x1) * dx + (py - y1) * dy) / (dx * dx + dy * dy)));
+  const t = Math.max(
+    0,
+    Math.min(1, ((px - x1) * dx + (py - y1) * dy) / (dx * dx + dy * dy))
+  );
   return Math.hypot(px - (x1 + t * dx), py - (y1 + t * dy));
 }
 
-function hitTestStroke(stroke: InkStroke, nx: number, ny: number, radius: number): boolean {
+function hitTestStroke(
+  stroke: InkStroke,
+  nx: number,
+  ny: number,
+  radius: number
+): boolean {
   const pts = stroke.points;
   for (let i = 0; i < pts.length; i++) {
     const [x1, y1] = pts[i];
@@ -85,7 +93,7 @@ function renderStrokePath(
   return getSvgPathFromStroke(outline);
 }
 
-export function AnnotationLayer({
+export const AnnotationLayer = memo(function AnnotationLayer({
   width,
   height,
   pageAnnotations,
@@ -104,13 +112,37 @@ export function AnnotationLayer({
   const svgRef = useRef<SVGSVGElement | null>(null);
   const [draftPoints, setDraftPoints] = useState<StrokePoint[] | null>(null);
   const [draftTool, setDraftTool] = useState<"pen" | "highlighter">("pen");
+  const draftPointsRef = useRef<StrokePoint[] | null>(null);
+  const draftToolRef = useRef<"pen" | "highlighter">("pen");
+  const rafRef = useRef<number | null>(null);
   const isErasingRef = useRef(false);
   const activePointerIdRef = useRef<number | null>(null);
   const [editingNoteId, setEditingNoteId] = useState<string | null>(null);
 
+  useEffect(() => {
+    return () => {
+      if (rafRef.current !== null) {
+        window.cancelAnimationFrame(rafRef.current);
+      }
+    };
+  }, []);
+
   const visibleStrokes = useMemo(
     () => pageAnnotations.strokes.filter((s) => visibleLayerIds.has(s.layerId)),
     [pageAnnotations.strokes, visibleLayerIds]
+  );
+
+  // Memoize committed stroke SVG paths so drawing a new stroke never re-runs perfect-freehand
+  // for existing strokes on the page.
+  const committedPaths = useMemo(
+    () =>
+      visibleStrokes.map((stroke) => ({
+        id: stroke.id,
+        d: renderStrokePath(stroke, width, height),
+        color: stroke.color,
+        isHighlighter: stroke.tool === "highlighter",
+      })),
+    [visibleStrokes, width, height]
   );
 
   const visibleNotes = useMemo(
@@ -118,15 +150,29 @@ export function AnnotationLayer({
     [pageAnnotations.notes, visibleLayerIds]
   );
 
-  function toNormalized(e: React.PointerEvent<SVGSVGElement>): StrokePoint | null {
+  function toNormalized(
+    e: React.PointerEvent<SVGSVGElement>
+  ): StrokePoint | null {
     const svg = svgRef.current;
     if (!svg) return null;
     const rect = svg.getBoundingClientRect();
     if (rect.width === 0 || rect.height === 0) return null;
     const x = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
     const y = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
-    const pressure = e.pointerType === "pen" && e.pressure > 0 ? e.pressure : 0.5;
+    const pressure =
+      e.pointerType === "pen" && e.pressure > 0 ? e.pressure : 0.5;
     return [x, y, pressure];
+  }
+
+  function flushDraft() {
+    rafRef.current = null;
+    const pts = draftPointsRef.current;
+    setDraftPoints(pts ? pts.slice() : null);
+  }
+
+  function scheduleDraftFlush() {
+    if (rafRef.current !== null) return;
+    rafRef.current = window.requestAnimationFrame(flushDraft);
   }
 
   function eraseAt(nx: number, ny: number) {
@@ -176,6 +222,8 @@ export function AnnotationLayer({
     }
 
     if (tool === "pen" || tool === "highlighter") {
+      draftToolRef.current = tool;
+      draftPointsRef.current = [pt];
       setDraftTool(tool);
       setDraftPoints([pt]);
     }
@@ -191,7 +239,10 @@ export function AnnotationLayer({
       return;
     }
 
-    setDraftPoints((prev) => (prev ? [...prev, pt] : prev));
+    if (draftPointsRef.current) {
+      draftPointsRef.current.push(pt);
+      scheduleDraftFlush();
+    }
   }
 
   function handlePointerUp(e: React.PointerEvent<SVGSVGElement>) {
@@ -203,26 +254,35 @@ export function AnnotationLayer({
       // ignore
     }
 
+    if (rafRef.current !== null) {
+      window.cancelAnimationFrame(rafRef.current);
+      rafRef.current = null;
+    }
+
     if (isErasingRef.current) {
       isErasingRef.current = false;
       return;
     }
 
-    if (draftPoints && draftPoints.length >= 2) {
+    const pts = draftPointsRef.current;
+    draftPointsRef.current = null;
+    setDraftPoints(null);
+
+    if (pts && pts.length >= 2) {
       onAddStroke({
         id: crypto.randomUUID(),
-        tool: draftTool,
+        tool: draftToolRef.current,
         color,
         size: strokeSize,
-        points: draftPoints,
+        points: pts,
         layerId: activeLayerId,
       });
-    } else if (draftPoints && draftPoints.length === 1) {
+    } else if (pts && pts.length === 1) {
       // Allow single tap dots (e.g. staccato markings)
-      const [x, y, p] = draftPoints[0];
+      const [x, y, p] = pts[0];
       onAddStroke({
         id: crypto.randomUUID(),
-        tool: draftTool,
+        tool: draftToolRef.current,
         color,
         size: strokeSize,
         points: [
@@ -232,7 +292,6 @@ export function AnnotationLayer({
         layerId: activeLayerId,
       });
     }
-    setDraftPoints(null);
   }
 
   const draftPath = useMemo(() => {
@@ -280,19 +339,18 @@ export function AnnotationLayer({
                 : ""
         }`}
         style={{
-          touchAction: tool === "pan" ? "auto" : palmRejection ? "pan-y pinch-zoom" : "none",
+          touchAction:
+            tool === "pan" ? "auto" : palmRejection ? "pan-y pinch-zoom" : "none",
         }}
       >
-        {visibleStrokes.map((stroke) => (
+        {committedPaths.map((stroke) => (
           <path
             key={stroke.id}
-            d={renderStrokePath(stroke, width, height)}
+            d={stroke.d}
             fill={stroke.color}
-            fillOpacity={stroke.tool === "highlighter" ? 0.34 : 0.96}
+            fillOpacity={stroke.isHighlighter ? 0.34 : 0.96}
             style={
-              stroke.tool === "highlighter"
-                ? { mixBlendMode: "multiply" }
-                : undefined
+              stroke.isHighlighter ? { mixBlendMode: "multiply" } : undefined
             }
           />
         ))}
@@ -367,4 +425,4 @@ export function AnnotationLayer({
       })}
     </div>
   );
-}
+});

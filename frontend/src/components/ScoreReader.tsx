@@ -25,6 +25,7 @@ import {
   ZoomIn,
   ZoomOut,
 } from "lucide-react";
+import { getPdfBuffer } from "../lib/localDb";
 import { exportAnnotatedPdf } from "../lib/pdfExport";
 import type {
   AnnotationTool,
@@ -42,7 +43,6 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 interface ScoreReaderProps {
   work: WorkItem;
   edition: EditionItem;
-  pdfBuffer: ArrayBuffer;
   initialAnnotations: ScoreAnnotations;
   onSaveAnnotations: (annotations: ScoreAnnotations) => Promise<void>;
   onClose: () => void;
@@ -50,11 +50,147 @@ interface ScoreReaderProps {
 
 const PEN_COLORS = ["#111827", "#dc2626", "#2563eb", "#16a34a", "#f59e0b"];
 const HIGHLIGHT_COLORS = ["#facc15", "#86efac", "#93c5fd", "#fca5a5"];
+const MAX_CACHED_PAGES = 8;
+const MAX_RENDER_PIXELS = 4_000_000;
+const READER_PREFS_KEY = "sheetshelf:readerPrefs";
+const LAST_PAGES_KEY = "sheetshelf:lastPages";
+
+type FitMode = "page" | "width" | "height" | "custom";
+
+interface ReaderPrefs {
+  twoPage: boolean;
+  separateCover: boolean;
+  fitMode: FitMode;
+  customScale: number;
+  palmRejection: boolean;
+}
+
+const DEFAULT_READER_PREFS: ReaderPrefs = {
+  twoPage: false,
+  separateCover: true,
+  fitMode: "page",
+  customScale: 1,
+  palmRejection: true,
+};
+
+function loadReaderPrefs(): ReaderPrefs {
+  try {
+    const raw = window.localStorage.getItem(READER_PREFS_KEY);
+    if (!raw) return DEFAULT_READER_PREFS;
+    const parsed = JSON.parse(raw) as Partial<ReaderPrefs>;
+    return {
+      twoPage:
+        typeof parsed.twoPage === "boolean"
+          ? parsed.twoPage
+          : DEFAULT_READER_PREFS.twoPage,
+      separateCover:
+        typeof parsed.separateCover === "boolean"
+          ? parsed.separateCover
+          : DEFAULT_READER_PREFS.separateCover,
+      fitMode:
+        parsed.fitMode === "page" ||
+        parsed.fitMode === "width" ||
+        parsed.fitMode === "height" ||
+        parsed.fitMode === "custom"
+          ? parsed.fitMode
+          : DEFAULT_READER_PREFS.fitMode,
+      customScale:
+        typeof parsed.customScale === "number" &&
+        parsed.customScale >= 0.35 &&
+        parsed.customScale <= 4
+          ? parsed.customScale
+          : DEFAULT_READER_PREFS.customScale,
+      palmRejection:
+        typeof parsed.palmRejection === "boolean"
+          ? parsed.palmRejection
+          : DEFAULT_READER_PREFS.palmRejection,
+    };
+  } catch {
+    return DEFAULT_READER_PREFS;
+  }
+}
+
+function saveReaderPrefs(prefs: ReaderPrefs): void {
+  try {
+    window.localStorage.setItem(READER_PREFS_KEY, JSON.stringify(prefs));
+  } catch {
+    // Ignore storage quota or private browsing errors
+  }
+}
+
+function loadLastPage(editionId: string): number {
+  try {
+    const raw = window.localStorage.getItem(LAST_PAGES_KEY);
+    if (!raw) return 1;
+    const map = JSON.parse(raw) as Record<string, number>;
+    const p = map[editionId];
+    return typeof p === "number" && Number.isInteger(p) && p >= 1 ? p : 1;
+  } catch {
+    return 1;
+  }
+}
+
+function saveLastPage(editionId: string, page: number): void {
+  try {
+    const raw = window.localStorage.getItem(LAST_PAGES_KEY);
+    const map = raw ? (JSON.parse(raw) as Record<string, number>) : {};
+    map[editionId] = page;
+    window.localStorage.setItem(LAST_PAGES_KEY, JSON.stringify(map));
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+function getSpreadPages(
+  page: number,
+  numPages: number,
+  twoPage: boolean,
+  separateCover: boolean
+): number[] {
+  if (!numPages || page < 1 || page > numPages) return [];
+  if (!twoPage) return [page];
+  if (separateCover) {
+    if (page === 1) return [1];
+    const left = page % 2 === 0 ? page : page - 1;
+    return left + 1 <= numPages ? [left, left + 1] : [left];
+  }
+  const left = page % 2 === 1 ? page : page - 1;
+  return left + 1 <= numPages ? [left, left + 1] : [left];
+}
+
+interface CachedPageBitmap {
+  canvas: HTMLCanvasElement;
+  width: number;
+  height: number;
+  pixelWidth: number;
+  pixelHeight: number;
+}
+
+function getCacheKey(pageNumber: number, scale: number): string {
+  return `${pageNumber}@${Math.round(scale * 100)}`;
+}
+
+function computeSafeDpr(vpWidth: number, vpHeight: number): number {
+  const nativeDpr = Math.min(window.devicePixelRatio || 1, 2);
+  const maxDprForBudget = Math.sqrt(
+    MAX_RENDER_PIXELS / Math.max(1, vpWidth * vpHeight)
+  );
+  return Math.max(1, Math.min(nativeDpr, maxDprForBudget));
+}
+
+function disposeBitmap(entry: CachedPageBitmap) {
+  entry.canvas.width = 0;
+  entry.canvas.height = 0;
+}
 
 interface RenderedPageProps {
-  pdfDoc: pdfjsLib.PDFDocumentProxy;
   pageNumber: number;
   scale: number;
+  fallbackSize: { width: number; height: number } | null;
+  acquireRenderedPage: (
+    pageNumber: number,
+    scale: number
+  ) => Promise<CachedPageBitmap | null>;
   pageAnnotations: PageAnnotations;
   visibleLayerIds: Set<string>;
   activeLayerId: string;
@@ -70,9 +206,10 @@ interface RenderedPageProps {
 }
 
 function PdfPageView({
-  pdfDoc,
   pageNumber,
   scale,
+  fallbackSize,
+  acquireRenderedPage,
   pageAnnotations,
   visibleLayerIds,
   activeLayerId,
@@ -88,50 +225,79 @@ function PdfPageView({
 }: RenderedPageProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [size, setSize] = useState<{ width: number; height: number } | null>(
-    null
+    fallbackSize
   );
 
   useEffect(() => {
     let cancelled = false;
-    let renderTask: pdfjsLib.RenderTask | null = null;
 
     (async () => {
-      const page = await pdfDoc.getPage(pageNumber);
-      if (cancelled) return;
-      const dpr = Math.min(window.devicePixelRatio || 1, 2);
-      const viewport = page.getViewport({ scale });
+      const bitmap = await acquireRenderedPage(pageNumber, scale);
+      if (cancelled || !bitmap) return;
+
       const canvas = canvasRef.current;
       if (!canvas) return;
-      const ctx = canvas.getContext("2d");
-      if (!ctx) return;
 
-      canvas.width = Math.floor(viewport.width * dpr);
-      canvas.height = Math.floor(viewport.height * dpr);
-      canvas.style.width = `${Math.floor(viewport.width)}px`;
-      canvas.style.height = `${Math.floor(viewport.height)}px`;
-      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-
-      setSize({
-        width: Math.floor(viewport.width),
-        height: Math.floor(viewport.height),
-      });
-
-      renderTask = page.render({ canvasContext: ctx, viewport });
-      try {
-        await renderTask.promise;
-      } catch {
-        // Render cancelled when turning pages or zooming rapidly
+      // Single-frame blit from offscreen canvas: no white flash during zoom/turn!
+      if (
+        canvas.width !== bitmap.pixelWidth ||
+        canvas.height !== bitmap.pixelHeight
+      ) {
+        canvas.width = bitmap.pixelWidth;
+        canvas.height = bitmap.pixelHeight;
       }
+      canvas.style.width = `${bitmap.width}px`;
+      canvas.style.height = `${bitmap.height}px`;
+      const ctx = canvas.getContext("2d");
+      if (ctx) {
+        ctx.drawImage(bitmap.canvas, 0, 0);
+      }
+
+      setSize((prev) =>
+        prev && prev.width === bitmap.width && prev.height === bitmap.height
+          ? prev
+          : { width: bitmap.width, height: bitmap.height }
+      );
     })();
 
     return () => {
       cancelled = true;
-      if (renderTask) renderTask.cancel();
     };
-  }, [pdfDoc, pageNumber, scale]);
+  }, [pageNumber, scale, acquireRenderedPage]);
+
+  const handleAddStroke = useCallback(
+    (s: InkStroke) => onAddStroke(pageNumber, s),
+    [onAddStroke, pageNumber]
+  );
+  const handleRemoveStroke = useCallback(
+    (id: string) => onRemoveStroke(pageNumber, id),
+    [onRemoveStroke, pageNumber]
+  );
+  const handleAddNote = useCallback(
+    (n: TextNote) => onAddNote(pageNumber, n),
+    [onAddNote, pageNumber]
+  );
+  const handleUpdateNote = useCallback(
+    (id: string, text: string) => onUpdateNote(pageNumber, id, text),
+    [onUpdateNote, pageNumber]
+  );
+  const handleRemoveNote = useCallback(
+    (id: string) => onRemoveNote(pageNumber, id),
+    [onRemoveNote, pageNumber]
+  );
 
   return (
-    <div className="relative shrink-0 overflow-hidden rounded-lg bg-white shadow-md">
+    <div
+      className="relative shrink-0 overflow-hidden rounded-lg bg-white shadow-md"
+      style={
+        !size && fallbackSize
+          ? {
+              width: Math.floor(fallbackSize.width * scale),
+              height: Math.floor(fallbackSize.height * scale),
+            }
+          : undefined
+      }
+    >
       <canvas ref={canvasRef} className="block" />
       {size && (
         <AnnotationLayer
@@ -144,11 +310,11 @@ function PdfPageView({
           color={color}
           strokeSize={strokeSize}
           palmRejection={palmRejection}
-          onAddStroke={(s) => onAddStroke(pageNumber, s)}
-          onRemoveStroke={(id) => onRemoveStroke(pageNumber, id)}
-          onAddNote={(n) => onAddNote(pageNumber, n)}
-          onUpdateNote={(id, text) => onUpdateNote(pageNumber, id, text)}
-          onRemoveNote={(id) => onRemoveNote(pageNumber, id)}
+          onAddStroke={handleAddStroke}
+          onRemoveStroke={handleRemoveStroke}
+          onAddNote={handleAddNote}
+          onUpdateNote={handleUpdateNote}
+          onRemoveNote={handleRemoveNote}
         />
       )}
     </div>
@@ -158,30 +324,66 @@ function PdfPageView({
 export function ScoreReader({
   work,
   edition,
-  pdfBuffer,
   initialAnnotations,
   onSaveAnnotations,
   onClose,
 }: ScoreReaderProps) {
+  const initialPrefs = useMemo(() => loadReaderPrefs(), []);
   const [pdfDoc, setPdfDoc] = useState<pdfjsLib.PDFDocumentProxy | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [numPages, setNumPages] = useState(0);
-  const [currentPage, setCurrentPage] = useState(1);
-  const [twoPage, setTwoPage] = useState(false);
-  const [separateCover, setSeparateCover] = useState(true);
-  const [fitMode, setFitMode] = useState<"page" | "width" | "height" | "custom">("page");
-  const [customScale, setCustomScale] = useState(1);
-  const [pageSize, setPageSize] = useState<{ width: number; height: number } | null>(null);
-  const [containerSize, setContainerSize] = useState<{ width: number; height: number }>({
-    width: typeof window !== "undefined" ? window.innerWidth : 1024,
-    height: typeof window !== "undefined" ? window.innerHeight - 120 : 720,
-  });
+  const [currentPage, setCurrentPage] = useState(() =>
+    loadLastPage(edition.id)
+  );
+  const [twoPage, setTwoPage] = useState(initialPrefs.twoPage);
+  const [separateCover, setSeparateCover] = useState(
+    initialPrefs.separateCover
+  );
+  const [fitMode, setFitMode] = useState<FitMode>(initialPrefs.fitMode);
+  const [customScale, setCustomScale] = useState(initialPrefs.customScale);
+  const [pageSize, setPageSize] = useState<{
+    width: number;
+    height: number;
+  } | null>(null);
+  const [containerSize, setContainerSize] = useState<{
+    width: number;
+    height: number;
+  }>({ width: 0, height: 0 });
+  const [containerMeasured, setContainerMeasured] = useState(false);
   const containerRef = useRef<HTMLDivElement | null>(null);
+
+  // Bounded LRU cache of rendered offscreen canvases (cleared on unmount)
+  const pageCacheRef = useRef<Map<string, CachedPageBitmap>>(new Map());
+  const inFlightRef = useRef<Map<string, Promise<CachedPageBitmap | null>>>(
+    new Map()
+  );
+  const pdfDocRef = useRef<pdfjsLib.PDFDocumentProxy | null>(null);
 
   const [tool, setTool] = useState<AnnotationTool>("pen");
   const [penColor, setPenColor] = useState(PEN_COLORS[0]);
   const [highlightColor, setHighlightColor] = useState(HIGHLIGHT_COLORS[0]);
   const [strokeSize, setStrokeSize] = useState(0.0028);
-  const [palmRejection, setPalmRejection] = useState(true);
+  const [palmRejection, setPalmRejection] = useState(
+    initialPrefs.palmRejection
+  );
+
+  // Persist reading mode preferences locally per device
+  useEffect(() => {
+    saveReaderPrefs({
+      twoPage,
+      separateCover,
+      fitMode,
+      customScale,
+      palmRejection,
+    });
+  }, [twoPage, separateCover, fitMode, customScale, palmRejection]);
+
+  // Persist last viewed page locally per edition
+  useEffect(() => {
+    if (currentPage >= 1 && (numPages === 0 || currentPage <= numPages)) {
+      saveLastPage(edition.id, currentPage);
+    }
+  }, [edition.id, currentPage, numPages]);
 
   const [annotations, setAnnotations] =
     useState<ScoreAnnotations>(initialAnnotations);
@@ -197,41 +399,176 @@ export function ScoreReader({
   const [exporting, setExporting] = useState(false);
   const saveTimerRef = useRef<number | null>(null);
 
-  // Load PDF once from a sliced copy (PDF.js worker may detach the passed buffer).
+  // Adopt newer remote annotations fetched in the background if user hasn't edited locally
+  useEffect(() => {
+    setAnnotations((prev) => {
+      if (
+        saveState === "saved" &&
+        history.length === 0 &&
+        initialAnnotations.scoreId === prev.scoreId &&
+        initialAnnotations.updatedAt > prev.updatedAt
+      ) {
+        return initialAnnotations;
+      }
+      return prev;
+    });
+  }, [initialAnnotations, saveState, history.length]);
+
+  const clearPageCache = useCallback(() => {
+    for (const entry of pageCacheRef.current.values()) {
+      disposeBitmap(entry);
+    }
+    pageCacheRef.current.clear();
+    inFlightRef.current.clear();
+  }, []);
+
+  // Load PDF straight from IndexedDB inside the reader (avoids keeping a giant buffer in React state
+  // and passes a fresh Uint8Array to PDF.js worker without an extra slice copy).
   useEffect(() => {
     let cancelled = false;
     let loaded: pdfjsLib.PDFDocumentProxy | null = null;
+    clearPageCache();
+    setLoadError(null);
+
     (async () => {
-      const task = pdfjsLib.getDocument({ data: pdfBuffer.slice(0) });
-      loaded = await task.promise;
-      if (cancelled) {
-        await loaded.destroy();
-        return;
+      try {
+        const buffer = await getPdfBuffer(edition.id);
+        if (cancelled) return;
+        if (!buffer) {
+          setLoadError("PDF file is missing from local storage.");
+          return;
+        }
+        const task = pdfjsLib.getDocument({ data: new Uint8Array(buffer) });
+        loaded = await task.promise;
+        if (cancelled) {
+          await loaded.destroy();
+          return;
+        }
+        pdfDocRef.current = loaded;
+        setPdfDoc(loaded);
+        setNumPages(loaded.numPages);
+        setCurrentPage((prev) => Math.max(1, Math.min(prev, loaded!.numPages)));
+        const firstPage = await loaded.getPage(1);
+        if (cancelled) return;
+        const vp = firstPage.getViewport({ scale: 1 });
+        setPageSize({ width: vp.width, height: vp.height });
+      } catch (err) {
+        if (!cancelled) {
+          setLoadError(
+            err instanceof Error ? err.message : "Failed to open PDF."
+          );
+        }
       }
-      setPdfDoc(loaded);
-      setNumPages(loaded.numPages);
-      const firstPage = await loaded.getPage(1);
-      const vp = firstPage.getViewport({ scale: 1 });
-      setPageSize({ width: vp.width, height: vp.height });
     })();
+
     return () => {
       cancelled = true;
+      pdfDocRef.current = null;
+      clearPageCache();
       if (loaded) void loaded.destroy();
     };
-  }, [pdfBuffer]);
+  }, [edition.id, clearPageCache]);
 
   // Observe viewport container size so fit modes respond to resizes and rotation
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
     const update = () => {
-      setContainerSize({ width: el.clientWidth, height: el.clientHeight });
+      if (el.clientWidth > 0 && el.clientHeight > 0) {
+        setContainerSize({ width: el.clientWidth, height: el.clientHeight });
+        setContainerMeasured(true);
+      }
     };
     update();
     const ro = new ResizeObserver(update);
     ro.observe(el);
     return () => ro.disconnect();
   }, []);
+
+  // Render or retrieve a page bitmap from the bounded LRU cache
+  const acquireRenderedPage = useCallback(
+    (pageNumber: number, scale: number): Promise<CachedPageBitmap | null> => {
+      const doc = pdfDocRef.current;
+      if (!doc || pageNumber < 1 || pageNumber > doc.numPages) {
+        return Promise.resolve(null);
+      }
+
+      const key = getCacheKey(pageNumber, scale);
+      const cache = pageCacheRef.current;
+      const existing = cache.get(key);
+      if (existing) {
+        // Refresh LRU position
+        cache.delete(key);
+        cache.set(key, existing);
+        return Promise.resolve(existing);
+      }
+
+      const inFlight = inFlightRef.current.get(key);
+      if (inFlight) return inFlight;
+
+      const promise = (async (): Promise<CachedPageBitmap | null> => {
+        try {
+          const page = await doc.getPage(pageNumber);
+          if (pdfDocRef.current !== doc) return null;
+
+          const viewport = page.getViewport({ scale });
+          const dpr = computeSafeDpr(viewport.width, viewport.height);
+          const cssW = Math.floor(viewport.width);
+          const cssH = Math.floor(viewport.height);
+          const pxW = Math.floor(viewport.width * dpr);
+          const pxH = Math.floor(viewport.height * dpr);
+
+          const offscreen = document.createElement("canvas");
+          offscreen.width = pxW;
+          offscreen.height = pxH;
+          const ctx = offscreen.getContext("2d", { alpha: false });
+          if (!ctx) return null;
+
+          // Fill white background (alpha: false avoids compositing cost)
+          ctx.fillStyle = "#ffffff";
+          ctx.fillRect(0, 0, pxW, pxH);
+          ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+          const task = page.render({ canvasContext: ctx, viewport });
+          await task.promise;
+
+          if (pdfDocRef.current !== doc) {
+            offscreen.width = 0;
+            offscreen.height = 0;
+            return null;
+          }
+
+          const entry: CachedPageBitmap = {
+            canvas: offscreen,
+            width: cssW,
+            height: cssH,
+            pixelWidth: pxW,
+            pixelHeight: pxH,
+          };
+
+          // Enforce LRU cap (important for iPadOS Safari canvas memory limit)
+          cache.set(key, entry);
+          while (cache.size > MAX_CACHED_PAGES) {
+            const oldestKey = cache.keys().next().value as string | undefined;
+            if (!oldestKey) break;
+            const oldest = cache.get(oldestKey);
+            if (oldest) disposeBitmap(oldest);
+            cache.delete(oldestKey);
+          }
+
+          return entry;
+        } catch {
+          return null;
+        } finally {
+          inFlightRef.current.delete(key);
+        }
+      })();
+
+      inFlightRef.current.set(key, promise);
+      return promise;
+    },
+    []
+  );
 
   // Debounced annotation persistence
   const scheduleSave = useCallback(
@@ -401,17 +738,10 @@ export function ScoreReader({
     setNewLayerName("");
   }
 
-  const visiblePages = useMemo(() => {
-    if (!numPages) return [];
-    if (!twoPage) return [currentPage];
-    if (separateCover) {
-      if (currentPage === 1) return [1];
-      const left = currentPage % 2 === 0 ? currentPage : currentPage - 1;
-      return left + 1 <= numPages ? [left, left + 1] : [left];
-    }
-    const left = currentPage % 2 === 1 ? currentPage : currentPage - 1;
-    return left + 1 <= numPages ? [left, left + 1] : [left];
-  }, [numPages, twoPage, separateCover, currentPage]);
+  const visiblePages = useMemo(
+    () => getSpreadPages(currentPage, numPages, twoPage, separateCover),
+    [numPages, twoPage, separateCover, currentPage]
+  );
 
   // Keyboard & Bluetooth page-turner pedal navigation
   const goPrev = useCallback(() => {
@@ -465,22 +795,86 @@ export function ScoreReader({
     [annotations.layers]
   );
 
-  const effectiveScale = useMemo(() => {
-    if (!pageSize) return 1;
-    const count = Math.max(1, visiblePages.length);
-    const padX = containerSize.width >= 640 ? 48 : 32;
-    const padY = containerSize.height >= 640 ? 48 : 32;
-    const gap = count > 1 ? 16 : 0;
-    const availW = Math.max(200, containerSize.width - padX - gap);
-    const availH = Math.max(200, containerSize.height - padY);
-    const scaleW = availW / (pageSize.width * count);
-    const scaleH = availH / pageSize.height;
+  const computeScaleForCount = useCallback(
+    (count: number): number | null => {
+      if (!pageSize || !containerMeasured) return null;
+      const safeCount = Math.max(1, count);
+      const padX = containerSize.width >= 640 ? 48 : 32;
+      const padY = containerSize.height >= 640 ? 48 : 32;
+      const gap = safeCount > 1 ? 16 : 0;
+      const availW = Math.max(200, containerSize.width - padX - gap);
+      const availH = Math.max(200, containerSize.height - padY);
+      const scaleW = availW / (pageSize.width * safeCount);
+      const scaleH = availH / pageSize.height;
 
-    if (fitMode === "width") return Math.max(0.35, Math.min(4, scaleW));
-    if (fitMode === "height") return Math.max(0.35, Math.min(4, scaleH));
-    if (fitMode === "page") return Math.max(0.35, Math.min(4, Math.min(scaleW, scaleH)));
-    return customScale;
-  }, [pageSize, visiblePages.length, containerSize, fitMode, customScale]);
+      if (fitMode === "width") return Math.max(0.35, Math.min(4, scaleW));
+      if (fitMode === "height") return Math.max(0.35, Math.min(4, scaleH));
+      if (fitMode === "page") {
+        return Math.max(0.35, Math.min(4, Math.min(scaleW, scaleH)));
+      }
+      return customScale;
+    },
+    [pageSize, containerMeasured, containerSize, fitMode, customScale]
+  );
+
+  const effectiveScale = useMemo(
+    () => computeScaleForCount(visiblePages.length),
+    [computeScaleForCount, visiblePages.length]
+  );
+
+  // Background pre-rendering of adjacent spreads at their exact target scale.
+  // Waits for visible pages first so they always render with priority, and never
+  // aborts mid-loop when individual visible pages finish rendering.
+  useEffect(() => {
+    if (!pdfDoc || !effectiveScale || visiblePages.length === 0) return;
+    let cancelled = false;
+
+    const first = visiblePages[0];
+    const last = visiblePages[visiblePages.length - 1];
+    const targets: { page: number; scale: number }[] = [];
+
+    if (last < numPages) {
+      const nextSpread = getSpreadPages(last + 1, numPages, twoPage, separateCover);
+      const nextScale = computeScaleForCount(nextSpread.length) ?? effectiveScale;
+      for (const p of nextSpread) {
+        targets.push({ page: p, scale: nextScale });
+      }
+    }
+
+    if (first > 1) {
+      const prevSpread = getSpreadPages(first - 1, numPages, twoPage, separateCover);
+      const prevScale = computeScaleForCount(prevSpread.length) ?? effectiveScale;
+      for (const p of prevSpread) {
+        targets.push({ page: p, scale: prevScale });
+      }
+    }
+
+    const timer = window.setTimeout(async () => {
+      await Promise.all(
+        visiblePages.map((p) => acquireRenderedPage(p, effectiveScale))
+      );
+      for (const { page, scale } of targets) {
+        if (cancelled) break;
+        const key = getCacheKey(page, scale);
+        if (pageCacheRef.current.has(key)) continue;
+        await acquireRenderedPage(page, scale);
+      }
+    }, 30);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [
+    pdfDoc,
+    effectiveScale,
+    visiblePages,
+    numPages,
+    twoPage,
+    separateCover,
+    computeScaleForCount,
+    acquireRenderedPage,
+  ]);
 
   const activeColor = tool === "highlighter" ? highlightColor : penColor;
   const palette = tool === "highlighter" ? HIGHLIGHT_COLORS : PEN_COLORS;
@@ -488,6 +882,8 @@ export function ScoreReader({
   async function handleExport() {
     setExporting(true);
     try {
+      const pdfBuffer = await getPdfBuffer(edition.id);
+      if (!pdfBuffer) return;
       await exportAnnotatedPdf(
         pdfBuffer,
         annotations,
@@ -523,7 +919,10 @@ export function ScoreReader({
               {work.title}
             </h2>
             <p className="truncate text-[11px] text-slate-500">
-              {[work.composer, edition.editor || edition.description || edition.subsection]
+              {[
+                work.composer,
+                edition.editor || edition.description || edition.subsection,
+              ]
                 .filter(Boolean)
                 .join(" · ")}
             </p>
@@ -682,7 +1081,11 @@ export function ScoreReader({
             <button
               onClick={() => setTwoPage((v) => !v)}
               className="rounded-md p-1.5 text-slate-600 hover:bg-white hover:text-slate-900"
-              title={twoPage ? "Switch to single page view" : "Switch to two-page spread"}
+              title={
+                twoPage
+                  ? "Switch to single page view"
+                  : "Switch to two-page spread"
+              }
             >
               {twoPage ? (
                 <RectangleVertical className="h-4 w-4" />
@@ -744,8 +1147,9 @@ export function ScoreReader({
           <div className="flex items-center gap-0.5 rounded-lg bg-slate-100 p-0.5">
             <button
               onClick={() => {
+                const base = effectiveScale ?? 1;
                 setFitMode("custom");
-                setCustomScale(Math.max(0.35, effectiveScale - 0.15));
+                setCustomScale(Math.max(0.35, base - 0.15));
               }}
               className="rounded p-1 text-slate-600 hover:bg-white"
               title="Zoom out"
@@ -753,12 +1157,13 @@ export function ScoreReader({
               <ZoomOut className="h-3.5 w-3.5" />
             </button>
             <span className="min-w-9 px-1 text-center text-[11px] font-medium text-slate-700">
-              {Math.round(effectiveScale * 100)}%
+              {Math.round((effectiveScale ?? 1) * 100)}%
             </span>
             <button
               onClick={() => {
+                const base = effectiveScale ?? 1;
                 setFitMode("custom");
-                setCustomScale(Math.min(4, effectiveScale + 0.15));
+                setCustomScale(Math.min(4, base + 0.15));
               }}
               className="rounded p-1 text-slate-600 hover:bg-white"
               title="Zoom in"
@@ -796,7 +1201,9 @@ export function ScoreReader({
         ref={containerRef}
         className="flex flex-1 items-start justify-center gap-4 overflow-auto p-4 sm:p-6"
       >
-        {!pdfDoc ? (
+        {loadError ? (
+          <div className="py-20 text-sm text-red-700">{loadError}</div>
+        ) : !pdfDoc || effectiveScale === null ? (
           <div className="flex items-center gap-2 py-20 text-sm text-slate-600">
             <Loader2 className="h-5 w-5 animate-spin" />
             Rendering score...
@@ -805,9 +1212,10 @@ export function ScoreReader({
           visiblePages.map((p) => (
             <PdfPageView
               key={p}
-              pdfDoc={pdfDoc}
               pageNumber={p}
               scale={effectiveScale}
+              fallbackSize={pageSize}
+              acquireRenderedPage={acquireRenderedPage}
               pageAnnotations={annotations.pages[p] ?? { strokes: [], notes: [] }}
               visibleLayerIds={visibleLayerIds}
               activeLayerId={activeLayerId}
@@ -844,7 +1252,9 @@ export function ScoreReader({
         </span>
         <button
           onClick={goNext}
-          disabled={(visiblePages[visiblePages.length - 1] ?? numPages) >= numPages}
+          disabled={
+            (visiblePages[visiblePages.length - 1] ?? numPages) >= numPages
+          }
           className="flex items-center gap-1 rounded-lg border border-slate-200 px-3 py-1.5 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-40"
         >
           Next

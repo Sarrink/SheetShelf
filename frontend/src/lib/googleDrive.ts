@@ -12,6 +12,88 @@ const APP_FOLDER_NAME = "SheetShelf";
 const SCORES_FOLDER_NAME = "scores";
 const ANNOTATIONS_FOLDER_NAME = "annotations";
 const LIBRARY_FILE_NAME = "library.json";
+const DRIVE_TOKEN_KEY = "sheetshelf:driveToken";
+const DRIVE_WAS_CONNECTED_KEY = "sheetshelf:driveWasConnected";
+const TOKEN_EXPIRY_BUFFER_MS = 60_000;
+
+export class DriveAuthExpiredError extends Error {
+  constructor(message = "Google Drive session expired. Please reconnect.") {
+    super(message);
+    this.name = "DriveAuthExpiredError";
+  }
+}
+
+export function saveStoredDriveToken(
+  accessToken: string,
+  expiresInSeconds: number
+): number {
+  const expiresAt = Date.now() + expiresInSeconds * 1000;
+  try {
+    window.localStorage.setItem(
+      DRIVE_TOKEN_KEY,
+      JSON.stringify({ accessToken, expiresAt })
+    );
+  } catch {
+    // Ignore storage errors
+  }
+  return expiresAt;
+}
+
+export function loadStoredDriveToken(): {
+  accessToken: string;
+  expiresAt: number;
+} | null {
+  try {
+    const raw = window.localStorage.getItem(DRIVE_TOKEN_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as {
+      accessToken?: string;
+      expiresAt?: number;
+    };
+    if (
+      typeof parsed.accessToken !== "string" ||
+      typeof parsed.expiresAt !== "number"
+    ) {
+      window.localStorage.removeItem(DRIVE_TOKEN_KEY);
+      return null;
+    }
+    if (Date.now() >= parsed.expiresAt - TOKEN_EXPIRY_BUFFER_MS) {
+      window.localStorage.removeItem(DRIVE_TOKEN_KEY);
+      return null;
+    }
+    return { accessToken: parsed.accessToken, expiresAt: parsed.expiresAt };
+  } catch {
+    return null;
+  }
+}
+
+export function clearStoredDriveToken(): void {
+  try {
+    window.localStorage.removeItem(DRIVE_TOKEN_KEY);
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function wasDriveConnected(): boolean {
+  try {
+    return window.localStorage.getItem(DRIVE_WAS_CONNECTED_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+export function setDriveWasConnected(val: boolean): void {
+  try {
+    if (val) {
+      window.localStorage.setItem(DRIVE_WAS_CONNECTED_KEY, "1");
+    } else {
+      window.localStorage.removeItem(DRIVE_WAS_CONNECTED_KEY);
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
 
 export interface DriveFolders {
   rootId: string;
@@ -80,6 +162,9 @@ async function driveFetch(
   const headers = new Headers(init.headers);
   headers.set("Authorization", `Bearer ${token}`);
   const res = await fetch(url, { ...init, headers });
+  if (res.status === 401) {
+    throw new DriveAuthExpiredError();
+  }
   if (!res.ok) {
     const text = await res.text().catch(() => "");
     throw new Error(

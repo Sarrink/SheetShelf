@@ -15,6 +15,7 @@ interface HeaderProps {
   onChangeView: (view: AppView) => void;
   googleConfigured: boolean;
   driveConnected: boolean;
+  wasConnected?: boolean;
   syncing: boolean;
   onConnectDrive: () => void;
   onDisconnectDrive: () => void;
@@ -29,6 +30,7 @@ export function Header({
   onChangeView,
   googleConfigured,
   driveConnected,
+  wasConnected,
   syncing,
   onConnectDrive,
   onDisconnectDrive,
@@ -135,7 +137,9 @@ export function Header({
               className="flex items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-slate-800"
             >
               <Cloud className="h-3.5 w-3.5" />
-              <span>Connect Google Drive</span>
+              <span>
+                {wasConnected ? "Reconnect Drive" : "Connect Google Drive"}
+              </span>
             </button>
           )}
         </div>

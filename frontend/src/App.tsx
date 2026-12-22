@@ -8,15 +8,21 @@ import { ScoreReader } from "./components/ScoreReader";
 import { UploadView } from "./components/UploadView";
 import {
   clearDriveFolderCache,
+  clearStoredDriveToken,
   deleteDriveFile,
   downloadScoreAnnotations,
   downloadScorePdf,
+  DriveAuthExpiredError,
   isGoogleConfigured,
+  loadStoredDriveToken,
   requestDriveAccessToken,
+  saveStoredDriveToken,
+  setDriveWasConnected,
   syncLibraryFromDrive,
   uploadLibraryIndex,
   uploadScoreAnnotations,
   uploadScorePdf,
+  wasDriveConnected,
 } from "./lib/googleDrive";
 import {
   deleteLocalAnnotations,
@@ -108,7 +114,16 @@ export function App() {
   const googleConfigured = isGoogleConfigured();
   const [view, setView] = useState<AppView>("library");
   const [library, setLibrary] = useState<LibraryIndex>(createEmptyLibrary());
-  const [driveToken, setDriveToken] = useState<string | null>(null);
+  const initialToken = useMemo(() => loadStoredDriveToken(), []);
+  const [driveToken, setDriveToken] = useState<string | null>(
+    initialToken?.accessToken ?? null
+  );
+  const [driveTokenExpiresAt, setDriveTokenExpiresAt] = useState<number | null>(
+    initialToken?.expiresAt ?? null
+  );
+  const [previouslyConnected, setPreviouslyConnected] = useState<boolean>(() =>
+    wasDriveConnected()
+  );
   const [driveLibraryFileId, setDriveLibraryFileId] = useState<string | null>(
     null
   );
@@ -129,7 +144,6 @@ export function App() {
   const [readerState, setReaderState] = useState<{
     work: WorkItem;
     edition: EditionItem;
-    pdfBuffer: ArrayBuffer;
     annotations: ScoreAnnotations;
   } | null>(null);
 
@@ -162,6 +176,26 @@ export function App() {
       setToast((prev) => (prev === msg ? null : prev));
     }, 4000);
   }, []);
+
+  const handleTokenExpired = useCallback(() => {
+    clearStoredDriveToken();
+    clearDriveFolderCache();
+    setDriveToken(null);
+    setDriveTokenExpiresAt(null);
+    showToast("Google Drive session expired. Click Reconnect Drive.");
+  }, [showToast]);
+
+  // Automatically clear token 60s before expiry so UI reflects session state cleanly
+  useEffect(() => {
+    if (!driveToken || !driveTokenExpiresAt) return;
+    const msLeft = driveTokenExpiresAt - 60_000 - Date.now();
+    if (msLeft <= 0) {
+      handleTokenExpired();
+      return;
+    }
+    const timer = window.setTimeout(handleTokenExpired, msLeft);
+    return () => window.clearTimeout(timer);
+  }, [driveToken, driveTokenExpiresAt, handleTokenExpired]);
 
   const syncWithDrive = useCallback(
     async (token: string, currentLocal?: LibraryIndex) => {
@@ -277,20 +311,28 @@ export function App() {
             : "Synced with Google Drive."
         );
       } catch (err) {
-        showToast(
-          err instanceof Error ? err.message : "Google Drive sync failed."
-        );
+        if (err instanceof DriveAuthExpiredError) {
+          handleTokenExpired();
+        } else {
+          showToast(
+            err instanceof Error ? err.message : "Google Drive sync failed."
+          );
+        }
       } finally {
         setSyncing(false);
       }
     },
-    [showToast]
+    [showToast, handleTokenExpired]
   );
 
   async function handleConnectDrive() {
     try {
-      const { accessToken } = await requestDriveAccessToken();
+      const { accessToken, expiresIn } = await requestDriveAccessToken();
+      const expiresAt = saveStoredDriveToken(accessToken, expiresIn);
+      setDriveWasConnected(true);
+      setPreviouslyConnected(true);
       setDriveToken(accessToken);
+      setDriveTokenExpiresAt(expiresAt);
       await syncWithDrive(accessToken, library);
     } catch (err) {
       showToast(
@@ -303,8 +345,12 @@ export function App() {
     if (driveToken && window.google?.accounts?.oauth2) {
       window.google.accounts.oauth2.revoke(driveToken);
     }
+    clearStoredDriveToken();
+    setDriveWasConnected(false);
+    setPreviouslyConnected(false);
     clearDriveFolderCache();
     setDriveToken(null);
+    setDriveTokenExpiresAt(null);
     setDriveLibraryFileId(null);
     showToast("Disconnected from Google Drive. Local copy kept.");
   }
@@ -541,24 +587,10 @@ export function App() {
       return;
     }
 
-    let annotations = await getLocalAnnotations(edition.id);
-    if (edition.driveAnnotationFileId && driveToken) {
-      try {
-        const remoteAnn = await downloadScoreAnnotations(
-          driveToken,
-          edition.driveAnnotationFileId
-        );
-        if (!annotations || remoteAnn.updatedAt > annotations.updatedAt) {
-          annotations = remoteAnn;
-          await saveLocalAnnotations(remoteAnn);
-        }
-      } catch {
-        // Keep local copy if offline
-      }
-    }
-    if (!annotations) {
-      annotations = createEmptyAnnotations(edition.id);
-    }
+    // Open immediately from local annotations without blocking on network
+    const localAnnotations =
+      (await getLocalAnnotations(edition.id)) ??
+      createEmptyAnnotations(edition.id);
 
     const now = new Date().toISOString();
     const touchedEdition: EditionItem = { ...edition, lastOpenedAt: now };
@@ -574,10 +606,33 @@ export function App() {
     setReaderState({
       work: touchedWork,
       edition: touchedEdition,
-      pdfBuffer: buffer,
-      annotations,
+      annotations: localAnnotations,
     });
     setView("reader");
+
+    // Reconcile newer annotations from Google Drive in the background
+    if (edition.driveAnnotationFileId && driveToken) {
+      const targetEditionId = edition.id;
+      const driveAnnId = edition.driveAnnotationFileId;
+      void (async () => {
+        try {
+          const remoteAnn = await downloadScoreAnnotations(
+            driveToken,
+            driveAnnId
+          );
+          if (remoteAnn.updatedAt > localAnnotations.updatedAt) {
+            await saveLocalAnnotations(remoteAnn);
+            setReaderState((prev) =>
+              prev && prev.edition.id === targetEditionId
+                ? { ...prev, annotations: remoteAnn }
+                : prev
+            );
+          }
+        } catch {
+          // Keep local copy if offline or fetch fails
+        }
+      })();
+    }
   }
 
   const handleSaveAnnotations = useCallback(
@@ -629,7 +684,6 @@ export function App() {
       <ScoreReader
         work={readerState.work}
         edition={readerState.edition}
-        pdfBuffer={readerState.pdfBuffer}
         initialAnnotations={readerState.annotations}
         onSaveAnnotations={handleSaveAnnotations}
         onClose={() => {
@@ -651,6 +705,7 @@ export function App() {
         }}
         googleConfigured={googleConfigured}
         driveConnected={Boolean(driveToken)}
+        wasConnected={previouslyConnected}
         syncing={syncing}
         onConnectDrive={handleConnectDrive}
         onDisconnectDrive={handleDisconnectDrive}
