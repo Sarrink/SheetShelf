@@ -32,7 +32,7 @@ export default defineConfig({
         ],
       },
       workbox: {
-        globPatterns: ["**/*.{js,css,html,svg,png,woff2,mjs}"],
+        globPatterns: ["**/*.{js,css,html,svg,png,woff2,mjs,wasm}"],
         maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
         navigateFallbackDenylist: [/\/privacy\.html$/],
       },

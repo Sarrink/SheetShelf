@@ -20,10 +20,13 @@ import {
   setDriveWasConnected,
   syncLibraryFromDrive,
   uploadLibraryIndex,
+  uploadOriginalPdf,
   uploadScoreAnnotations,
   uploadScorePdf,
   wasDriveConnected,
 } from "./lib/googleDrive";
+import { formatEditionFilename, savePdfWithDialog } from "./lib/fileDownload";
+import { formatMB } from "./lib/format";
 import {
   deleteLocalAnnotations,
   deletePdfBuffer,
@@ -35,6 +38,7 @@ import {
   saveLocalAnnotations,
   savePdfBuffer,
 } from "./lib/localDb";
+import { optimizePdf } from "./lib/pdfOptimizer";
 import {
   createEmptyAnnotations,
   createEmptyLibrary,
@@ -70,7 +74,11 @@ function mergeLibraries(local: LibraryIndex, remote: LibraryIndex): LibraryIndex
         edMap.set(e.id, {
           ...rem,
           ...e,
+          optimized: Boolean(e.optimized || rem.optimized) || undefined,
+          pdfDirty: Boolean(e.pdfDirty || rem.pdfDirty) || undefined,
           driveFileId: e.driveFileId || rem.driveFileId,
+          driveOriginalFileId: e.driveOriginalFileId || rem.driveOriginalFileId,
+          originalFileSize: e.originalFileSize || rem.originalFileSize,
           driveAnnotationFileId:
             e.driveAnnotationFileId || rem.driveAnnotationFileId,
           lastOpenedAt,
@@ -108,6 +116,7 @@ export interface SaveEditionMetadata {
   editor: string | null;
   publisher: string | null;
   imslpFileId: string | null;
+  optimized?: boolean;
 }
 
 export function App() {
@@ -218,16 +227,17 @@ export function App() {
           for (const ed of work.editions) {
             let nextEd = ed;
 
-            // 1. Upload local PDF if not yet on Google Drive
-            if (!nextEd.driveFileId) {
+            // 1. Upload local PDF if not yet on Google Drive or replaced locally (e.g. optimized offline)
+            if (!nextEd.driveFileId || nextEd.pdfDirty) {
               const pdfBuf = await getPdfBuffer(nextEd.id);
               if (pdfBuf) {
                 const driveFileId = await uploadScorePdf(
                   token,
                   nextEd.id,
-                  pdfBuf
+                  pdfBuf,
+                  nextEd.driveFileId
                 );
-                nextEd = { ...nextEd, driveFileId };
+                nextEd = { ...nextEd, driveFileId, pdfDirty: undefined };
                 workChanged = true;
                 uploadedPdfs += 1;
               }
@@ -383,7 +393,8 @@ export function App() {
     workMeta: SaveWorkMetadata,
     editionMeta: SaveEditionMetadata,
     pdfBuffer: ArrayBuffer,
-    targetWorkId?: string | null
+    targetWorkId?: string | null,
+    originalBuffer?: ArrayBuffer | null
   ): Promise<{ work: WorkItem; edition: EditionItem }> {
     const now = new Date().toISOString();
     const editionId = crypto.randomUUID();
@@ -391,15 +402,41 @@ export function App() {
     await refreshCachedPdfs();
 
     let driveFileId: string | undefined;
+    let driveOriginalFileId: string | undefined;
+    let originalFileSize: number | undefined;
     if (driveToken) {
+      if (originalBuffer) {
+        try {
+          driveOriginalFileId = await uploadOriginalPdf(
+            driveToken,
+            editionId,
+            originalBuffer
+          );
+          originalFileSize = originalBuffer.byteLength;
+        } catch (err) {
+          if (err instanceof DriveAuthExpiredError) {
+            handleTokenExpired();
+          } else {
+            showToast(
+              err instanceof Error
+                ? `Saved reading copy (archiving original to Drive failed: ${err.message})`
+                : "Saved reading copy (archiving original to Drive failed)."
+            );
+          }
+        }
+      }
       try {
         driveFileId = await uploadScorePdf(driveToken, editionId, pdfBuffer);
       } catch (err) {
-        showToast(
-          err instanceof Error
-            ? `Saved locally (PDF upload to Drive failed: ${err.message})`
-            : "Saved locally (PDF upload to Drive failed)."
-        );
+        if (err instanceof DriveAuthExpiredError) {
+          handleTokenExpired();
+        } else {
+          showToast(
+            err instanceof Error
+              ? `Saved locally (PDF upload to Drive failed: ${err.message})`
+              : "Saved locally (PDF upload to Drive failed)."
+          );
+        }
       }
     }
 
@@ -412,7 +449,10 @@ export function App() {
       publisher: editionMeta.publisher,
       imslpFileId: editionMeta.imslpFileId,
       fileSize: pdfBuffer.byteLength,
+      optimized: editionMeta.optimized,
       driveFileId,
+      driveOriginalFileId,
+      originalFileSize,
       addedAt: now,
     };
 
@@ -475,6 +515,9 @@ export function App() {
       await deleteLocalAnnotations(ed.id);
       if (driveToken) {
         if (ed.driveFileId) await deleteDriveFile(driveToken, ed.driveFileId);
+        if (ed.driveOriginalFileId) {
+          await deleteDriveFile(driveToken, ed.driveOriginalFileId);
+        }
         if (ed.driveAnnotationFileId) {
           await deleteDriveFile(driveToken, ed.driveAnnotationFileId);
         }
@@ -496,6 +539,9 @@ export function App() {
     if (driveToken) {
       if (edition.driveFileId) {
         await deleteDriveFile(driveToken, edition.driveFileId);
+      }
+      if (edition.driveOriginalFileId) {
+        await deleteDriveFile(driveToken, edition.driveOriginalFileId);
       }
       if (edition.driveAnnotationFileId) {
         await deleteDriveFile(driveToken, edition.driveAnnotationFileId);
@@ -534,13 +580,212 @@ export function App() {
     showToast("Removed local copy (still safe in Google Drive).");
   }
 
+  async function handleOptimizeEdition(
+    work: WorkItem,
+    edition: EditionItem,
+    options: { archiveOriginal: boolean; convertToBw?: boolean },
+    onProgress?: (status: string) => void
+  ) {
+    if (options.archiveOriginal && !driveToken) {
+      showToast("Connect Google Drive to archive the original PDF.");
+      return;
+    }
+
+    try {
+      let buffer = await getPdfBuffer(edition.id);
+      if (!buffer && edition.driveFileId && driveToken) {
+        onProgress?.("Downloading from Drive...");
+        showToast("Downloading score from Google Drive to optimize...");
+        buffer = await downloadScorePdf(driveToken, edition.driveFileId);
+      }
+      if (!buffer) {
+        showToast(
+          edition.driveFileId
+            ? "Connect Google Drive to download and optimize this edition."
+            : "PDF file is missing from local storage."
+        );
+        return;
+      }
+
+      const result = await optimizePdf(
+        buffer,
+        { convertToBw: options.convertToBw },
+        (cur, total) => onProgress?.(`Optimizing ${cur}/${total}...`)
+      );
+
+      if (result.skippedVector) {
+        const now = new Date().toISOString();
+        const updatedEdition: EditionItem = {
+          ...edition,
+          pageCount: result.pageCount,
+          optimized: true,
+        };
+        const updatedWork: WorkItem = {
+          ...work,
+          updatedAt: now,
+          editions: work.editions.map((e) =>
+            e.id === edition.id ? updatedEdition : e
+          ),
+        };
+        await persistLibrary({
+          version: 2,
+          updatedAt: now,
+          works: library.works.map((w) =>
+            w.id === updatedWork.id ? updatedWork : w
+          ),
+        });
+        showToast("Already a crisp vector PDF — kept original untouched.");
+        return;
+      }
+
+      // Archive the untouched original to Drive BEFORE modifying local or Drive reading copies
+      let driveOriginalFileId = edition.driveOriginalFileId;
+      let originalFileSize = edition.originalFileSize;
+      let archivedNow = false;
+      if (options.archiveOriginal && driveToken) {
+        onProgress?.("Archiving original to Drive...");
+        driveOriginalFileId = await uploadOriginalPdf(
+          driveToken,
+          edition.id,
+          buffer,
+          edition.driveOriginalFileId
+        );
+        originalFileSize = buffer.byteLength;
+        archivedNow = true;
+      }
+
+      await savePdfBuffer(edition.id, result.buffer);
+      await refreshCachedPdfs();
+
+      let driveFileId = edition.driveFileId;
+      let pdfDirty: boolean | undefined = true;
+      if (driveToken) {
+        onProgress?.("Uploading optimized copy...");
+        try {
+          driveFileId = await uploadScorePdf(
+            driveToken,
+            edition.id,
+            result.buffer,
+            edition.driveFileId
+          );
+          pdfDirty = undefined;
+        } catch (err) {
+          if (err instanceof DriveAuthExpiredError) {
+            handleTokenExpired();
+          } else {
+            showToast(
+              err instanceof Error
+                ? `Optimized locally (Drive update failed: ${err.message})`
+                : "Optimized locally (Drive update failed)."
+            );
+          }
+        }
+      }
+
+      const now = new Date().toISOString();
+      const updatedEdition: EditionItem = {
+        ...edition,
+        fileSize: result.optimizedBytes,
+        pageCount: result.pageCount,
+        optimized: true,
+        pdfDirty,
+        driveFileId,
+        driveOriginalFileId,
+        originalFileSize,
+      };
+      const updatedWork: WorkItem = {
+        ...work,
+        updatedAt: now,
+        editions: work.editions.map((e) =>
+          e.id === edition.id ? updatedEdition : e
+        ),
+      };
+      await persistLibrary({
+        version: 2,
+        updatedAt: now,
+        works: library.works.map((w) =>
+          w.id === updatedWork.id ? updatedWork : w
+        ),
+      });
+
+      const vectorNote =
+        result.vectorPages > 0
+          ? ` (kept ${result.vectorPages} vector ${result.vectorPages === 1 ? "page" : "pages"})`
+          : "";
+      showToast(
+        `Optimized: ${formatMB(result.originalBytes)} → ${formatMB(result.optimizedBytes)}${vectorNote}${archivedNow ? " (original archived to Drive)" : ""}`
+      );
+    } catch (err) {
+      if (err instanceof DriveAuthExpiredError) {
+        handleTokenExpired();
+      } else {
+        showToast(
+          err instanceof Error
+            ? `Optimization failed: ${err.message}`
+            : "Optimization failed."
+        );
+      }
+    }
+  }
+
+  async function handleDownloadEdition(
+    work: WorkItem,
+    edition: EditionItem,
+    variant: "reading" | "original"
+  ) {
+    if (variant === "original") {
+      if (!edition.driveOriginalFileId) {
+        showToast("No original archive is stored for this edition.");
+        return;
+      }
+      if (!driveToken) {
+        showToast("Connect Google Drive to download the original archive.");
+        return;
+      }
+    } else if (!(edition.id in cachedPdfSizes)) {
+      if (!edition.driveFileId) {
+        showToast("PDF file is missing from local storage.");
+        return;
+      }
+      if (!driveToken) {
+        showToast("Connect Google Drive to download this PDF.");
+        return;
+      }
+    }
+
+    const filename = formatEditionFilename(work, edition, variant);
+    try {
+      const outcome = await savePdfWithDialog(filename, async () => {
+        if (variant === "original") {
+          showToast("Downloading original archive from Google Drive...");
+          return downloadScorePdf(driveToken!, edition.driveOriginalFileId!);
+        }
+        const local = await getPdfBuffer(edition.id);
+        if (local) return local;
+        showToast("Downloading score from Google Drive...");
+        return downloadScorePdf(driveToken!, edition.driveFileId!);
+      });
+      if (outcome === "saved") {
+        showToast(`Saved "${filename}".`);
+      }
+    } catch (err) {
+      if (err instanceof DriveAuthExpiredError) {
+        handleTokenExpired();
+      } else {
+        showToast(
+          err instanceof Error ? `Download failed: ${err.message}` : "Download failed."
+        );
+      }
+    }
+  }
+
   async function handleClearSyncedCache() {
     const syncedIds = new Set<string>();
     const allKnownIds = new Set<string>();
     for (const w of library.works) {
       for (const e of w.editions) {
         allKnownIds.add(e.id);
-        if (e.driveFileId) syncedIds.add(e.id);
+        if (e.driveFileId && !e.pdfDirty) syncedIds.add(e.id);
       }
     }
     let freedBytes = 0;
@@ -553,10 +798,9 @@ export function App() {
       }
     }
     await refreshCachedPdfs();
-    const mb = (freedBytes / (1024 * 1024)).toFixed(2);
     showToast(
       count > 0
-        ? `Cleared ${count} cached ${count === 1 ? "file" : "files"} (${mb} MB freed).`
+        ? `Cleared ${count} cached ${count === 1 ? "file" : "files"} (${formatMB(freedBytes)} freed).`
         : "No synced cached files to clear."
     );
   }
@@ -723,7 +967,10 @@ export function App() {
           <LibraryView
             works={library.works}
             cachedPdfSizes={cachedPdfSizes}
+            driveConnected={Boolean(driveToken)}
             onEvictLocalPdf={handleEvictLocalPdf}
+            onOptimizeEdition={handleOptimizeEdition}
+            onDownloadEdition={handleDownloadEdition}
             onOpenEdition={handleOpenEdition}
             onUpdateWork={handleUpdateWork}
             onDeleteWork={handleDeleteWork}
@@ -750,6 +997,7 @@ export function App() {
           <ImslpSearchView
             initialPageTitle={imslpInitialPage}
             savedFileIds={savedFileIds}
+            driveConnected={Boolean(driveToken)}
             onSaveEdition={handleSaveEdition}
             onOpenEdition={handleOpenEdition}
           />
@@ -758,6 +1006,7 @@ export function App() {
           <UploadView
             works={library.works}
             initialTargetWorkId={uploadTargetWorkId}
+            driveConnected={Boolean(driveToken)}
             onSaveEdition={handleSaveEdition}
             onOpenEdition={handleOpenEdition}
           />

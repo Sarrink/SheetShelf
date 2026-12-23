@@ -1,5 +1,5 @@
 import {
-  migrateLibraryIndex,
+  parseLibraryIndex,
   type LibraryIndex,
   type ScoreAnnotations,
 } from "../types";
@@ -10,6 +10,7 @@ const DRIVE_SCOPE = "https://www.googleapis.com/auth/drive.file";
 
 const APP_FOLDER_NAME = "SheetShelf";
 const SCORES_FOLDER_NAME = "scores";
+const ORIGINALS_FOLDER_NAME = "originals";
 const ANNOTATIONS_FOLDER_NAME = "annotations";
 const LIBRARY_FILE_NAME = "library.json";
 const DRIVE_TOKEN_KEY = "sheetshelf:driveToken";
@@ -98,6 +99,7 @@ export function setDriveWasConnected(val: boolean): void {
 export interface DriveFolders {
   rootId: string;
   scoresId: string;
+  originalsId: string;
   annotationsId: string;
 }
 
@@ -241,11 +243,12 @@ export function clearDriveFolderCache(): void {
 export async function ensureAppFolders(token: string): Promise<DriveFolders> {
   if (cachedFolders) return cachedFolders;
   const rootId = await ensureFolder(token, APP_FOLDER_NAME);
-  const [scoresId, annotationsId] = await Promise.all([
+  const [scoresId, originalsId, annotationsId] = await Promise.all([
     ensureFolder(token, SCORES_FOLDER_NAME, rootId),
+    ensureFolder(token, ORIGINALS_FOLDER_NAME, rootId),
     ensureFolder(token, ANNOTATIONS_FOLDER_NAME, rootId),
   ]);
-  cachedFolders = { rootId, scoresId, annotationsId };
+  cachedFolders = { rootId, scoresId, originalsId, annotationsId };
   return cachedFolders;
 }
 
@@ -294,7 +297,7 @@ export async function syncLibraryFromDrive(
   if (!fileId) return { fileId: null, index: null };
   const res = await driveFetch(token, `${DRIVE_API}/files/${fileId}?alt=media`);
   const raw = await res.json();
-  return { fileId, index: migrateLibraryIndex(raw) };
+  return { fileId, index: parseLibraryIndex(raw) };
 }
 
 export async function uploadLibraryIndex(
@@ -330,6 +333,20 @@ export async function uploadScorePdf(
   const blob = new Blob([buffer], { type: "application/pdf" });
   const metadata: Record<string, unknown> = { name: fileName };
   if (!existingFileId) metadata.parents = [folders.scoresId];
+  return uploadMultipart(token, metadata, blob, existingFileId);
+}
+
+export async function uploadOriginalPdf(
+  token: string,
+  scoreId: string,
+  buffer: ArrayBuffer,
+  existingFileId?: string
+): Promise<string> {
+  const folders = await ensureAppFolders(token);
+  const fileName = `${scoreId}.pdf`;
+  const blob = new Blob([buffer], { type: "application/pdf" });
+  const metadata: Record<string, unknown> = { name: fileName };
+  if (!existingFileId) metadata.parents = [folders.originalsId];
   return uploadMultipart(token, metadata, blob, existingFileId);
 }
 

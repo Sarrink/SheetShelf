@@ -1,4 +1,4 @@
-"""FastAPI entrypoint for the stateless MusicManager IMSLP backend."""
+"""FastAPI entrypoint for the stateless SheetShelf IMSLP backend."""
 
 from __future__ import annotations
 

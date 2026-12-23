@@ -14,7 +14,14 @@ import {
   X,
 } from "lucide-react";
 import type { SaveEditionMetadata, SaveWorkMetadata } from "../App";
+import {
+  getBoolPref,
+  PREF_ARCHIVE_ORIGINAL,
+  PREF_OPTIMIZE_BW,
+  setBoolPref,
+} from "../lib/format";
 import { getImslpWork, searchImslp } from "../lib/imslpApi";
+import { optimizePdf } from "../lib/pdfOptimizer";
 import type {
   EditionFile,
   EditionGroup,
@@ -27,11 +34,13 @@ import type {
 interface ImslpSearchViewProps {
   initialPageTitle?: string | null;
   savedFileIds: Set<string>;
+  driveConnected: boolean;
   onSaveEdition: (
     workMeta: SaveWorkMetadata,
     editionMeta: SaveEditionMetadata,
     pdfBuffer: ArrayBuffer,
-    targetWorkId?: string | null
+    targetWorkId?: string | null,
+    originalBuffer?: ArrayBuffer | null
   ) => Promise<{ work: WorkItem; edition: EditionItem }>;
   onOpenEdition: (work: WorkItem, edition: EditionItem) => void;
 }
@@ -45,6 +54,7 @@ interface SectionGroup {
 export function ImslpSearchView({
   initialPageTitle,
   savedFileIds,
+  driveConnected,
   onSaveEdition,
   onOpenEdition,
 }: ImslpSearchViewProps) {
@@ -71,9 +81,17 @@ export function ImslpSearchView({
   const [activeEdition, setActiveEdition] = useState<EditionGroup | null>(null);
   const [thumbFailed, setThumbFailed] = useState(false);
   const [savingFileId, setSavingFileId] = useState<string | null>(null);
+  const [saveProgress, setSaveProgress] = useState<string>("");
+  const [optimizeOnImport, setOptimizeOnImport] = useState(true);
+  const [convertToBw, setConvertToBw] = useState(() =>
+    getBoolPref(PREF_OPTIMIZE_BW)
+  );
+  const [archiveOriginal, setArchiveOriginal] = useState(() =>
+    getBoolPref(PREF_ARCHIVE_ORIGINAL)
+  );
   const [modalError, setModalError] = useState<string | null>(null);
   const [savedRefs, setSavedRefs] = useState<
-    Record<string, { work: WorkItem; edition: EditionItem }>
+    Record<string, { work: WorkItem; edition: EditionItem; keptVector?: boolean }>
   >({});
 
   const loadWorkByPage = useCallback(async (pageTitle: string) => {
@@ -148,8 +166,30 @@ export function ImslpSearchView({
     if (!selectedWork) return;
     setModalError(null);
     setSavingFileId(fileEntry.file_id);
+    setSaveProgress("Reading...");
     try {
-      const buffer = await file.arrayBuffer();
+      const rawBuffer = await file.arrayBuffer();
+      let readingBuffer = rawBuffer;
+      let didOptimize = false;
+      let keptVector = false;
+      if (optimizeOnImport) {
+        setSaveProgress("Optimizing...");
+        const optimized = await optimizePdf(
+          rawBuffer,
+          { convertToBw },
+          (cur, total) => setSaveProgress(`Optimizing ${cur}/${total}...`)
+        );
+        readingBuffer = optimized.buffer;
+        didOptimize = true;
+        keptVector = optimized.skippedVector;
+      }
+      const originalToArchive =
+        didOptimize && !keptVector && archiveOriginal && driveConnected
+          ? rawBuffer
+          : null;
+      setSaveProgress(
+        originalToArchive ? "Saving & archiving..." : "Saving..."
+      );
       const m = selectedWork.metadata;
       const result = await onSaveEdition(
         {
@@ -172,16 +212,23 @@ export function ImslpSearchView({
           editor: edition.editor,
           publisher: edition.publisher,
           imslpFileId: fileEntry.file_id,
+          optimized: didOptimize || undefined,
         },
-        buffer
+        readingBuffer,
+        null,
+        originalToArchive
       );
-      setSavedRefs((prev) => ({ ...prev, [fileEntry.file_id]: result }));
+      setSavedRefs((prev) => ({
+        ...prev,
+        [fileEntry.file_id]: { ...result, keptVector },
+      }));
     } catch (err) {
       setModalError(
         err instanceof Error ? err.message : "Failed to save PDF."
       );
     } finally {
       setSavingFileId(null);
+      setSaveProgress("");
     }
   }
 
@@ -589,8 +636,64 @@ export function ImslpSearchView({
                   </div>
                 )}
                 <div>
-                  <dt className="text-xs font-semibold text-slate-400">
-                    Files ({activeEdition.files.length})
+                  <dt className="space-y-1.5 text-xs font-semibold text-slate-400">
+                    <span>Files ({activeEdition.files.length})</span>
+                    <div className="space-y-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-2 font-normal text-slate-600">
+                      <label className="flex cursor-pointer items-center gap-1.5">
+                        <input
+                          type="checkbox"
+                          checked={optimizeOnImport}
+                          onChange={(e) =>
+                            setOptimizeOnImport(e.target.checked)
+                          }
+                          className="accent-amber-500"
+                        />
+                        <span>Optimize PDF for fast reading</span>
+                      </label>
+                      {optimizeOnImport && (
+                        <>
+                          <label className="ml-5 flex cursor-pointer items-center gap-1.5 text-slate-600">
+                            <input
+                              type="checkbox"
+                              checked={convertToBw}
+                              onChange={(e) => {
+                                const next = e.target.checked;
+                                setConvertToBw(next);
+                                setBoolPref(PREF_OPTIMIZE_BW, next);
+                              }}
+                              className="accent-amber-500"
+                            />
+                            <span>
+                              Convert all pages to black &amp; white (smallest
+                              file, best for scans)
+                            </span>
+                          </label>
+                          <label
+                            className={`ml-5 flex items-center gap-1.5 ${
+                              driveConnected
+                                ? "cursor-pointer text-slate-600"
+                                : "cursor-not-allowed text-slate-400"
+                            }`}
+                          >
+                            <input
+                              type="checkbox"
+                              disabled={!driveConnected}
+                              checked={archiveOriginal && driveConnected}
+                              onChange={(e) => {
+                                const next = e.target.checked;
+                                setArchiveOriginal(next);
+                                setBoolPref(PREF_ARCHIVE_ORIGINAL, next);
+                              }}
+                              className="accent-indigo-600"
+                            />
+                            <span>
+                              Also archive original PDF to Google Drive
+                              {!driveConnected && " (connect Drive)"}
+                            </span>
+                          </label>
+                        </>
+                      )}
+                    </div>
                   </dt>
                   <dd className="mt-1.5 space-y-2.5">
                     {activeEdition.files.map((fileEntry) => {
@@ -637,6 +740,11 @@ export function ImslpSearchView({
                                 <span className="flex items-center gap-1 text-xs font-medium text-emerald-700">
                                   <CheckCircle2 className="h-4 w-4" />
                                   Saved to library
+                                  {savedRef.keptVector && (
+                                    <span className="font-normal text-emerald-600">
+                                      (vector PDF kept untouched)
+                                    </span>
+                                  )}
                                 </span>
                                 <button
                                   type="button"
@@ -676,7 +784,7 @@ export function ImslpSearchView({
                                   )}
                                   <span>
                                     {isSaving
-                                      ? "Saving..."
+                                      ? saveProgress || "Saving..."
                                       : alreadyInLibrary
                                         ? "2. Attach Another Copy"
                                         : "2. Attach PDF (or drop here)"}

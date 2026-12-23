@@ -63,7 +63,11 @@ export interface EditionItem {
   imslpFileId: string | null;
   pageCount?: number;
   fileSize?: number;
+  optimized?: boolean;
+  pdfDirty?: boolean;
   driveFileId?: string;
+  driveOriginalFileId?: string;
+  originalFileSize?: number;
   driveAnnotationFileId?: string;
   addedAt: string;
   lastOpenedAt?: string;
@@ -95,114 +99,13 @@ export interface LibraryIndex {
   works: WorkItem[];
 }
 
-// Legacy v1 flat schema (for automatic migration)
-interface LegacyScoreItem {
-  id: string;
-  title: string;
-  composer: string | null;
-  opusCatalogue: string | null;
-  key: string | null;
-  movements: string | null;
-  yearOfComposition: string | null;
-  instrumentation: string | null;
-  pieceStyle: string | null;
-  edition: string | null;
-  publisher: string | null;
-  editor: string | null;
-  imslpPageTitle: string | null;
-  imslpUrl: string | null;
-  imslpFileId: string | null;
-  tags: string[];
-  pageCount?: number;
-  fileSize?: number;
-  driveFileId?: string;
-  driveAnnotationFileId?: string;
-  createdAt: string;
-  updatedAt: string;
-  lastOpenedAt?: string;
-}
-
-export function migrateLibraryIndex(raw: unknown): LibraryIndex {
+export function parseLibraryIndex(raw: unknown): LibraryIndex {
   if (!raw || typeof raw !== "object") {
     return createEmptyLibrary();
   }
-  const obj = raw as {
-    version?: number;
-    updatedAt?: string;
-    works?: WorkItem[];
-    items?: LegacyScoreItem[];
-  };
+  const obj = raw as { version?: number; works?: WorkItem[] };
   if (obj.version === 2 && Array.isArray(obj.works)) {
     return obj as LibraryIndex;
-  }
-  if (Array.isArray(obj.items)) {
-    const workMap = new Map<string, WorkItem>();
-    const standalone: WorkItem[] = [];
-
-    for (const item of obj.items) {
-      const edition: EditionItem = {
-        id: item.id,
-        section: null,
-        subsection: null,
-        description: item.edition,
-        editor: item.editor,
-        publisher: item.publisher,
-        imslpFileId: item.imslpFileId,
-        pageCount: item.pageCount,
-        fileSize: item.fileSize,
-        driveFileId: item.driveFileId,
-        driveAnnotationFileId: item.driveAnnotationFileId,
-        addedAt: item.createdAt,
-        lastOpenedAt: item.lastOpenedAt,
-      };
-
-      const groupKey = item.imslpPageTitle?.trim() || null;
-      if (groupKey && workMap.has(groupKey)) {
-        const existing = workMap.get(groupKey)!;
-        existing.editions.push(edition);
-        if (item.updatedAt > existing.updatedAt) {
-          existing.updatedAt = item.updatedAt;
-        }
-        if (
-          item.lastOpenedAt &&
-          (!existing.lastOpenedAt || item.lastOpenedAt > existing.lastOpenedAt)
-        ) {
-          existing.lastOpenedAt = item.lastOpenedAt;
-        }
-        continue;
-      }
-
-      const work: WorkItem = {
-        id: item.id,
-        title: item.title,
-        composer: item.composer,
-        opusCatalogue: item.opusCatalogue,
-        key: item.key,
-        movements: item.movements,
-        yearOfComposition: item.yearOfComposition,
-        instrumentation: item.instrumentation,
-        pieceStyle: item.pieceStyle,
-        imslpPageTitle: item.imslpPageTitle,
-        imslpUrl: item.imslpUrl,
-        tags: item.tags ?? [],
-        editions: [edition],
-        createdAt: item.createdAt,
-        updatedAt: item.updatedAt,
-        lastOpenedAt: item.lastOpenedAt,
-      };
-
-      if (groupKey) {
-        workMap.set(groupKey, work);
-      } else {
-        standalone.push(work);
-      }
-    }
-
-    return {
-      version: 2,
-      updatedAt: obj.updatedAt || new Date().toISOString(),
-      works: [...workMap.values(), ...standalone],
-    };
   }
   return createEmptyLibrary();
 }

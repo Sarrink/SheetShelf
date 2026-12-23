@@ -1,6 +1,12 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import * as pdfjsLib from "pdfjs-dist";
-import pdfWorkerUrl from "pdfjs-dist/build/pdf.worker.min.mjs?url";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import { getPdfjsWasmUrl, pdfjsLib } from "../lib/pdfjsSetup";
 import {
   ArrowLeft,
   ChevronLeft,
@@ -25,6 +31,8 @@ import {
   ZoomIn,
   ZoomOut,
 } from "lucide-react";
+import { formatEditionFilename, savePdfWithDialog } from "../lib/fileDownload";
+import { getEditionLabel } from "../lib/format";
 import { getPdfBuffer } from "../lib/localDb";
 import { exportAnnotatedPdf } from "../lib/pdfExport";
 import type {
@@ -38,7 +46,7 @@ import type {
 } from "../types";
 import { AnnotationLayer } from "./AnnotationLayer";
 
-pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
+const EMPTY_PAGE_ANNOTATIONS: PageAnnotations = { strokes: [], notes: [] };
 
 interface ScoreReaderProps {
   work: WorkItem;
@@ -50,8 +58,15 @@ interface ScoreReaderProps {
 
 const PEN_COLORS = ["#111827", "#dc2626", "#2563eb", "#16a34a", "#f59e0b"];
 const HIGHLIGHT_COLORS = ["#facc15", "#86efac", "#93c5fd", "#fca5a5"];
-const MAX_CACHED_PAGES = 8;
-const MAX_RENDER_PIXELS = 4_000_000;
+const isIOS =
+  typeof navigator !== "undefined" &&
+  (/iPad|iPhone|iPod/.test(navigator.userAgent) ||
+    (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1));
+const MAX_CACHED_PAGES = isIOS ? 12 : 32;
+const MAX_SINGLE_PAGE_PIXELS = 4_000_000;
+const MAX_SPREAD_PAGE_PIXELS = 2_250_000;
+const PRELOAD_DEBOUNCE_MS = 250;
+const PRELOAD_GAP_MS = 30;
 const READER_PREFS_KEY = "sheetshelf:readerPrefs";
 const LAST_PAGES_KEY = "sheetshelf:lastPages";
 
@@ -159,7 +174,7 @@ function getSpreadPages(
 }
 
 interface CachedPageBitmap {
-  canvas: HTMLCanvasElement;
+  source: ImageBitmap | HTMLCanvasElement;
   width: number;
   height: number;
   pixelWidth: number;
@@ -170,26 +185,64 @@ function getCacheKey(pageNumber: number, scale: number): string {
   return `${pageNumber}@${Math.round(scale * 100)}`;
 }
 
-function computeSafeDpr(vpWidth: number, vpHeight: number): number {
+function computeSafeDpr(
+  vpWidth: number,
+  vpHeight: number,
+  spreadCount = 1
+): number {
   const nativeDpr = Math.min(window.devicePixelRatio || 1, 2);
+  const pixelBudget =
+    spreadCount >= 2 ? MAX_SPREAD_PAGE_PIXELS : MAX_SINGLE_PAGE_PIXELS;
   const maxDprForBudget = Math.sqrt(
-    MAX_RENDER_PIXELS / Math.max(1, vpWidth * vpHeight)
+    pixelBudget / Math.max(1, vpWidth * vpHeight)
   );
   return Math.max(1, Math.min(nativeDpr, maxDprForBudget));
 }
 
 function disposeBitmap(entry: CachedPageBitmap) {
-  entry.canvas.width = 0;
-  entry.canvas.height = 0;
+  if (
+    typeof ImageBitmap !== "undefined" &&
+    entry.source instanceof ImageBitmap
+  ) {
+    entry.source.close();
+  } else if (entry.source instanceof HTMLCanvasElement) {
+    entry.source.width = 0;
+    entry.source.height = 0;
+  }
+}
+
+async function canvasToBitmapSource(
+  canvas: HTMLCanvasElement
+): Promise<ImageBitmap | HTMLCanvasElement> {
+  if (typeof createImageBitmap === "function") {
+    try {
+      const bmp = await createImageBitmap(canvas);
+      // Free the temporary canvas backing store immediately once promoted to ImageBitmap
+      canvas.width = 0;
+      canvas.height = 0;
+      return bmp;
+    } catch {
+      return canvas;
+    }
+  }
+  return canvas;
 }
 
 interface RenderedPageProps {
   pageNumber: number;
   scale: number;
+  spreadCount: number;
   fallbackSize: { width: number; height: number } | null;
-  acquireRenderedPage: (
+  getCachedPage: (
     pageNumber: number,
     scale: number
+  ) => CachedPageBitmap | null;
+  getAnyCachedPage: (pageNumber: number) => CachedPageBitmap | null;
+  acquireRenderedPage: (
+    pageNumber: number,
+    scale: number,
+    isBackground?: boolean,
+    spreadCount?: number
   ) => Promise<CachedPageBitmap | null>;
   pageAnnotations: PageAnnotations;
   visibleLayerIds: Set<string>;
@@ -205,10 +258,33 @@ interface RenderedPageProps {
   onRemoveNote: (pageNumber: number, noteId: string) => void;
 }
 
+function blitToCanvas(
+  target: HTMLCanvasElement,
+  source: ImageBitmap | HTMLCanvasElement,
+  cssW: number,
+  cssH: number,
+  pxW: number,
+  pxH: number
+) {
+  if (target.width !== pxW || target.height !== pxH) {
+    target.width = pxW;
+    target.height = pxH;
+  }
+  target.style.width = `${cssW}px`;
+  target.style.height = `${cssH}px`;
+  const ctx = target.getContext("2d", { alpha: false });
+  if (ctx) {
+    ctx.drawImage(source, 0, 0, pxW, pxH);
+  }
+}
+
 function PdfPageView({
   pageNumber,
   scale,
+  spreadCount,
   fallbackSize,
+  getCachedPage,
+  getAnyCachedPage,
   acquireRenderedPage,
   pageAnnotations,
   visibleLayerIds,
@@ -224,35 +300,91 @@ function PdfPageView({
   onRemoveNote,
 }: RenderedPageProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const scaledFallback = useMemo(
+    () =>
+      fallbackSize
+        ? {
+            width: Math.floor(fallbackSize.width * scale),
+            height: Math.floor(fallbackSize.height * scale),
+          }
+        : null,
+    [fallbackSize, scale]
+  );
   const [size, setSize] = useState<{ width: number; height: number } | null>(
-    fallbackSize
+    () => {
+      const hit = getCachedPage(pageNumber, scale);
+      return hit ? { width: hit.width, height: hit.height } : scaledFallback;
+    }
   );
 
+  // Synchronous blit before paint on cache hit — 0ms, zero white flash!
+  // On scale miss, stretch any existing cached bitmap for the same page immediately.
+  useLayoutEffect(() => {
+    const canvas = canvasRef.current;
+    const hit = getCachedPage(pageNumber, scale);
+    if (hit && canvas) {
+      blitToCanvas(
+        canvas,
+        hit.source,
+        hit.width,
+        hit.height,
+        hit.pixelWidth,
+        hit.pixelHeight
+      );
+      setSize((prev) =>
+        prev && prev.width === hit.width && prev.height === hit.height
+          ? prev
+          : { width: hit.width, height: hit.height }
+      );
+      return;
+    }
+
+    const fallbackBitmap = getAnyCachedPage(pageNumber);
+    if (fallbackBitmap && canvas && scaledFallback) {
+      blitToCanvas(
+        canvas,
+        fallbackBitmap.source,
+        scaledFallback.width,
+        scaledFallback.height,
+        fallbackBitmap.pixelWidth,
+        fallbackBitmap.pixelHeight
+      );
+    }
+    if (scaledFallback) {
+      setSize((prev) =>
+        prev &&
+        prev.width === scaledFallback.width &&
+        prev.height === scaledFallback.height
+          ? prev
+          : scaledFallback
+      );
+    }
+  }, [pageNumber, scale, getCachedPage, getAnyCachedPage, scaledFallback]);
+
+  // On exact cache miss: decode and render once at target scale
   useEffect(() => {
+    if (getCachedPage(pageNumber, scale)) return;
     let cancelled = false;
 
-    (async () => {
-      const bitmap = await acquireRenderedPage(pageNumber, scale);
+    void (async () => {
+      const bitmap = await acquireRenderedPage(
+        pageNumber,
+        scale,
+        false,
+        spreadCount
+      );
       if (cancelled || !bitmap) return;
 
       const canvas = canvasRef.current;
       if (!canvas) return;
-
-      // Single-frame blit from offscreen canvas: no white flash during zoom/turn!
-      if (
-        canvas.width !== bitmap.pixelWidth ||
-        canvas.height !== bitmap.pixelHeight
-      ) {
-        canvas.width = bitmap.pixelWidth;
-        canvas.height = bitmap.pixelHeight;
-      }
-      canvas.style.width = `${bitmap.width}px`;
-      canvas.style.height = `${bitmap.height}px`;
-      const ctx = canvas.getContext("2d");
-      if (ctx) {
-        ctx.drawImage(bitmap.canvas, 0, 0);
-      }
-
+      blitToCanvas(
+        canvas,
+        bitmap.source,
+        bitmap.width,
+        bitmap.height,
+        bitmap.pixelWidth,
+        bitmap.pixelHeight
+      );
       setSize((prev) =>
         prev && prev.width === bitmap.width && prev.height === bitmap.height
           ? prev
@@ -263,7 +395,7 @@ function PdfPageView({
     return () => {
       cancelled = true;
     };
-  }, [pageNumber, scale, acquireRenderedPage]);
+  }, [pageNumber, scale, spreadCount, getCachedPage, acquireRenderedPage]);
 
   const handleAddStroke = useCallback(
     (s: InkStroke) => onAddStroke(pageNumber, s),
@@ -289,18 +421,12 @@ function PdfPageView({
   return (
     <div
       className="relative shrink-0 overflow-hidden rounded-lg bg-white shadow-md"
-      style={
-        !size && fallbackSize
-          ? {
-              width: Math.floor(fallbackSize.width * scale),
-              height: Math.floor(fallbackSize.height * scale),
-            }
-          : undefined
-      }
+      style={size ? { width: size.width, height: size.height } : undefined}
     >
       <canvas ref={canvasRef} className="block" />
       {size && (
         <AnnotationLayer
+          key={pageNumber}
           width={size.width}
           height={size.height}
           pageAnnotations={pageAnnotations}
@@ -352,11 +478,12 @@ export function ScoreReader({
   const [containerMeasured, setContainerMeasured] = useState(false);
   const containerRef = useRef<HTMLDivElement | null>(null);
 
-  // Bounded LRU cache of rendered offscreen canvases (cleared on unmount)
+  // Bounded LRU cache of GPU-backed ImageBitmaps (cleared on unmount)
   const pageCacheRef = useRef<Map<string, CachedPageBitmap>>(new Map());
   const inFlightRef = useRef<Map<string, Promise<CachedPageBitmap | null>>>(
     new Map()
   );
+  const activeTasksRef = useRef<Map<string, pdfjsLib.RenderTask>>(new Map());
   const pdfDocRef = useRef<pdfjsLib.PDFDocumentProxy | null>(null);
 
   const [tool, setTool] = useState<AnnotationTool>("pen");
@@ -414,19 +541,32 @@ export function ScoreReader({
     });
   }, [initialAnnotations, saveState, history.length]);
 
+  const cancelStaleTasks = useCallback((keepKeys?: Set<string>) => {
+    for (const [key, task] of activeTasksRef.current.entries()) {
+      if (keepKeys && keepKeys.has(key)) continue;
+      try {
+        task.cancel();
+      } catch {
+        // Ignore already-completed tasks
+      }
+      activeTasksRef.current.delete(key);
+      inFlightRef.current.delete(key);
+    }
+  }, []);
+
   const clearPageCache = useCallback(() => {
+    cancelStaleTasks();
     for (const entry of pageCacheRef.current.values()) {
       disposeBitmap(entry);
     }
     pageCacheRef.current.clear();
     inFlightRef.current.clear();
-  }, []);
+  }, [cancelStaleTasks]);
 
-  // Load PDF straight from IndexedDB inside the reader (avoids keeping a giant buffer in React state
-  // and passes a fresh Uint8Array to PDF.js worker without an extra slice copy).
+  // Load PDF straight from IndexedDB with WASM JBIG2/JPEG2000 decoders enabled
   useEffect(() => {
     let cancelled = false;
-    let loaded: pdfjsLib.PDFDocumentProxy | null = null;
+    let loadingTask: pdfjsLib.PDFDocumentLoadingTask | null = null;
     clearPageCache();
     setLoadError(null);
 
@@ -438,16 +578,20 @@ export function ScoreReader({
           setLoadError("PDF file is missing from local storage.");
           return;
         }
-        const task = pdfjsLib.getDocument({ data: new Uint8Array(buffer) });
-        loaded = await task.promise;
+        loadingTask = pdfjsLib.getDocument({
+          data: new Uint8Array(buffer),
+          wasmUrl: getPdfjsWasmUrl(),
+          useWasm: true,
+        });
+        const loaded = await loadingTask.promise;
         if (cancelled) {
-          await loaded.destroy();
+          await loadingTask.destroy();
           return;
         }
         pdfDocRef.current = loaded;
         setPdfDoc(loaded);
         setNumPages(loaded.numPages);
-        setCurrentPage((prev) => Math.max(1, Math.min(prev, loaded!.numPages)));
+        setCurrentPage((prev) => Math.max(1, Math.min(prev, loaded.numPages)));
         const firstPage = await loaded.getPage(1);
         if (cancelled) return;
         const vp = firstPage.getViewport({ scale: 1 });
@@ -465,7 +609,7 @@ export function ScoreReader({
       cancelled = true;
       pdfDocRef.current = null;
       clearPageCache();
-      if (loaded) void loaded.destroy();
+      if (loadingTask) void loadingTask.destroy();
     };
   }, [edition.id, clearPageCache]);
 
@@ -485,68 +629,102 @@ export function ScoreReader({
     return () => ro.disconnect();
   }, []);
 
-  // Render or retrieve a page bitmap from the bounded LRU cache
+  // Synchronous cache lookup (refreshes LRU recency)
+  const getCachedPage = useCallback(
+    (pageNumber: number, scale: number): CachedPageBitmap | null => {
+      const key = getCacheKey(pageNumber, scale);
+      const cache = pageCacheRef.current;
+      const existing = cache.get(key);
+      if (!existing) return null;
+      cache.delete(key);
+      cache.set(key, existing);
+      return existing;
+    },
+    []
+  );
+
+  // Find any cached scale for this page (most recent first) for instant zoom/resize previews
+  const getAnyCachedPage = useCallback(
+    (pageNumber: number): CachedPageBitmap | null => {
+      const prefix = `${pageNumber}@`;
+      let latest: CachedPageBitmap | null = null;
+      for (const [key, entry] of pageCacheRef.current.entries()) {
+        if (key.startsWith(prefix)) latest = entry;
+      }
+      return latest;
+    },
+    []
+  );
+
+  // Render or retrieve a full-res page bitmap from the bounded LRU ImageBitmap cache
   const acquireRenderedPage = useCallback(
-    (pageNumber: number, scale: number): Promise<CachedPageBitmap | null> => {
+    (
+      pageNumber: number,
+      scale: number,
+      _isBackground = false,
+      spreadCount = 1
+    ): Promise<CachedPageBitmap | null> => {
       const doc = pdfDocRef.current;
       if (!doc || pageNumber < 1 || pageNumber > doc.numPages) {
         return Promise.resolve(null);
       }
 
       const key = getCacheKey(pageNumber, scale);
-      const cache = pageCacheRef.current;
-      const existing = cache.get(key);
-      if (existing) {
-        // Refresh LRU position
-        cache.delete(key);
-        cache.set(key, existing);
-        return Promise.resolve(existing);
-      }
+      const cached = getCachedPage(pageNumber, scale);
+      if (cached) return Promise.resolve(cached);
 
       const inFlight = inFlightRef.current.get(key);
       if (inFlight) return inFlight;
 
-      const promise = (async (): Promise<CachedPageBitmap | null> => {
+      let promise!: Promise<CachedPageBitmap | null>;
+      promise = (async (): Promise<CachedPageBitmap | null> => {
+        const domCanvas = document.createElement("canvas");
         try {
           const page = await doc.getPage(pageNumber);
           if (pdfDocRef.current !== doc) return null;
 
           const viewport = page.getViewport({ scale });
-          const dpr = computeSafeDpr(viewport.width, viewport.height);
+          const dpr = computeSafeDpr(
+            viewport.width,
+            viewport.height,
+            spreadCount
+          );
           const cssW = Math.floor(viewport.width);
           const cssH = Math.floor(viewport.height);
           const pxW = Math.floor(viewport.width * dpr);
           const pxH = Math.floor(viewport.height * dpr);
 
-          const offscreen = document.createElement("canvas");
-          offscreen.width = pxW;
-          offscreen.height = pxH;
-          const ctx = offscreen.getContext("2d", { alpha: false });
-          if (!ctx) return null;
+          domCanvas.width = pxW;
+          domCanvas.height = pxH;
 
-          // Fill white background (alpha: false avoids compositing cost)
-          ctx.fillStyle = "#ffffff";
-          ctx.fillRect(0, 0, pxW, pxH);
-          ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+          // Omit canvasContext so PDF.js v6 runs all painting inside RendererWorker off the main thread!
+          const task = page.render({
+            canvas: domCanvas,
+            viewport,
+            transform: dpr !== 1 ? [dpr, 0, 0, dpr, 0, 0] : undefined,
+            background: "#ffffff",
+          });
+          activeTasksRef.current.set(key, task);
 
-          const task = page.render({ canvasContext: ctx, viewport });
           await task.promise;
+          activeTasksRef.current.delete(key);
 
           if (pdfDocRef.current !== doc) {
-            offscreen.width = 0;
-            offscreen.height = 0;
+            domCanvas.width = 0;
+            domCanvas.height = 0;
             return null;
           }
 
+          const source = await canvasToBitmapSource(domCanvas);
           const entry: CachedPageBitmap = {
-            canvas: offscreen,
+            source,
             width: cssW,
             height: cssH,
             pixelWidth: pxW,
             pixelHeight: pxH,
           };
 
-          // Enforce LRU cap (important for iPadOS Safari canvas memory limit)
+          const cache = pageCacheRef.current;
           cache.set(key, entry);
           while (cache.size > MAX_CACHED_PAGES) {
             const oldestKey = cache.keys().next().value as string | undefined;
@@ -558,16 +736,21 @@ export function ScoreReader({
 
           return entry;
         } catch {
+          domCanvas.width = 0;
+          domCanvas.height = 0;
+          activeTasksRef.current.delete(key);
           return null;
         } finally {
-          inFlightRef.current.delete(key);
+          if (inFlightRef.current.get(key) === promise) {
+            inFlightRef.current.delete(key);
+          }
         }
       })();
 
       inFlightRef.current.set(key, promise);
       return promise;
     },
-    []
+    [getCachedPage]
   );
 
   // Debounced annotation persistence
@@ -610,7 +793,7 @@ export function ScoreReader({
   );
 
   function getPageAnn(ann: ScoreAnnotations, page: number): PageAnnotations {
-    return ann.pages[page] ?? { strokes: [], notes: [] };
+    return ann.pages[page] ?? EMPTY_PAGE_ANNOTATIONS;
   }
 
   const handleAddStroke = useCallback(
@@ -706,7 +889,7 @@ export function ScoreReader({
     [mutateAnnotations]
   );
 
-  function handleUndo() {
+  const handleUndo = useCallback(() => {
     setHistory((h) => {
       if (h.length === 0) return h;
       const previous = h[h.length - 1];
@@ -714,7 +897,7 @@ export function ScoreReader({
       scheduleSave(previous);
       return h.slice(0, -1);
     });
-  }
+  }, [scheduleSave]);
 
   function handleToggleLayer(layerId: string) {
     mutateAnnotations((prev) => ({
@@ -788,7 +971,7 @@ export function ScoreReader({
     }
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  });
+  }, [goNext, goPrev, handleUndo]);
 
   const visibleLayerIds = useMemo(
     () => new Set(annotations.layers.filter((l) => l.visible).map((l) => l.id)),
@@ -807,12 +990,13 @@ export function ScoreReader({
       const scaleW = availW / (pageSize.width * safeCount);
       const scaleH = availH / pageSize.height;
 
-      if (fitMode === "width") return Math.max(0.35, Math.min(4, scaleW));
-      if (fitMode === "height") return Math.max(0.35, Math.min(4, scaleH));
-      if (fitMode === "page") {
-        return Math.max(0.35, Math.min(4, Math.min(scaleW, scaleH)));
-      }
-      return customScale;
+      let raw = customScale;
+      if (fitMode === "width") raw = scaleW;
+      else if (fitMode === "height") raw = scaleH;
+      else if (fitMode === "page") raw = Math.min(scaleW, scaleH);
+      const clamped = Math.max(0.35, Math.min(4, raw));
+      // Quantize to 2% steps so scrollbar/subpixel jitter never invalidates cached pages
+      return Math.round(clamped * 50) / 50;
     },
     [pageSize, containerMeasured, containerSize, fitMode, customScale]
   );
@@ -822,44 +1006,62 @@ export function ScoreReader({
     [computeScaleForCount, visiblePages.length]
   );
 
-  // Background pre-rendering of adjacent spreads at their exact target scale.
-  // Waits for visible pages first so they always render with priority, and never
-  // aborts mid-loop when individual visible pages finish rendering.
+  // Cancel ALL stale renders (visible & background) immediately on page turn,
+  // then wait 250ms before preloading 2 spreads ahead + 1 spread behind so
+  // rapid page turns never pile up in the PDF.js worker or starve the main thread.
   useEffect(() => {
     if (!pdfDoc || !effectiveScale || visiblePages.length === 0) return;
     let cancelled = false;
 
+    const visibleKeys = new Set(
+      visiblePages.map((p) => getCacheKey(p, effectiveScale))
+    );
+    cancelStaleTasks(visibleKeys);
+
     const first = visiblePages[0];
     const last = visiblePages[visiblePages.length - 1];
-    const targets: { page: number; scale: number }[] = [];
+    const targets: { page: number; scale: number; spreadCount: number }[] = [];
 
-    if (last < numPages) {
-      const nextSpread = getSpreadPages(last + 1, numPages, twoPage, separateCover);
-      const nextScale = computeScaleForCount(nextSpread.length) ?? effectiveScale;
-      for (const p of nextSpread) {
-        targets.push({ page: p, scale: nextScale });
+    let cursor = last;
+    for (let i = 0; i < 2 && cursor < numPages; i++) {
+      const spread = getSpreadPages(
+        cursor + 1,
+        numPages,
+        twoPage,
+        separateCover
+      );
+      const spreadScale =
+        computeScaleForCount(spread.length) ?? effectiveScale;
+      for (const p of spread) {
+        targets.push({ page: p, scale: spreadScale, spreadCount: spread.length });
       }
+      cursor = spread[spread.length - 1];
     }
 
     if (first > 1) {
-      const prevSpread = getSpreadPages(first - 1, numPages, twoPage, separateCover);
-      const prevScale = computeScaleForCount(prevSpread.length) ?? effectiveScale;
-      for (const p of prevSpread) {
-        targets.push({ page: p, scale: prevScale });
+      const prev1 = getSpreadPages(first - 1, numPages, twoPage, separateCover);
+      const scalePrev = computeScaleForCount(prev1.length) ?? effectiveScale;
+      for (const p of prev1) {
+        targets.push({ page: p, scale: scalePrev, spreadCount: prev1.length });
       }
     }
 
     const timer = window.setTimeout(async () => {
+      // Wait for visible pages first so they always render with highest priority
       await Promise.all(
-        visiblePages.map((p) => acquireRenderedPage(p, effectiveScale))
+        visiblePages.map((p) =>
+          acquireRenderedPage(p, effectiveScale, false, visiblePages.length)
+        )
       );
-      for (const { page, scale } of targets) {
+      for (const { page, scale, spreadCount } of targets) {
         if (cancelled) break;
         const key = getCacheKey(page, scale);
         if (pageCacheRef.current.has(key)) continue;
-        await acquireRenderedPage(page, scale);
+        await acquireRenderedPage(page, scale, true, spreadCount);
+        if (cancelled) break;
+        await new Promise((r) => window.setTimeout(r, PRELOAD_GAP_MS));
       }
-    }, 30);
+    }, PRELOAD_DEBOUNCE_MS);
 
     return () => {
       cancelled = true;
@@ -874,6 +1076,7 @@ export function ScoreReader({
     separateCover,
     computeScaleForCount,
     acquireRenderedPage,
+    cancelStaleTasks,
   ]);
 
   const activeColor = tool === "highlighter" ? highlightColor : penColor;
@@ -884,10 +1087,9 @@ export function ScoreReader({
     try {
       const pdfBuffer = await getPdfBuffer(edition.id);
       if (!pdfBuffer) return;
-      await exportAnnotatedPdf(
-        pdfBuffer,
-        annotations,
-        `${work.title}-annotated.pdf`
+      const filename = formatEditionFilename(work, edition, "annotated");
+      await savePdfWithDialog(filename, () =>
+        exportAnnotatedPdf(pdfBuffer, annotations)
       );
     } finally {
       setExporting(false);
@@ -919,10 +1121,7 @@ export function ScoreReader({
               {work.title}
             </h2>
             <p className="truncate text-[11px] text-slate-500">
-              {[
-                work.composer,
-                edition.editor || edition.description || edition.subsection,
-              ]
+              {[work.composer, getEditionLabel(edition, "")]
                 .filter(Boolean)
                 .join(" · ")}
             </p>
@@ -1200,6 +1399,7 @@ export function ScoreReader({
       <div
         ref={containerRef}
         className="flex flex-1 items-start justify-center gap-4 overflow-auto p-4 sm:p-6"
+        style={{ scrollbarGutter: "stable" }}
       >
         {loadError ? (
           <div className="py-20 text-sm text-red-700">{loadError}</div>
@@ -1209,14 +1409,17 @@ export function ScoreReader({
             Rendering score...
           </div>
         ) : (
-          visiblePages.map((p) => (
+          visiblePages.map((p, slotIndex) => (
             <PdfPageView
-              key={p}
+              key={`slot-${slotIndex}`}
               pageNumber={p}
               scale={effectiveScale}
+              spreadCount={visiblePages.length}
               fallbackSize={pageSize}
+              getCachedPage={getCachedPage}
+              getAnyCachedPage={getAnyCachedPage}
               acquireRenderedPage={acquireRenderedPage}
-              pageAnnotations={annotations.pages[p] ?? { strokes: [], notes: [] }}
+              pageAnnotations={annotations.pages[p] ?? EMPTY_PAGE_ANNOTATIONS}
               visibleLayerIds={visibleLayerIds}
               activeLayerId={activeLayerId}
               tool={tool}

@@ -13,50 +13,36 @@ function apiUrl(path: string, params?: Record<string, string>): string {
   return `${base}?${qs}`;
 }
 
-export async function checkBackendHealth(): Promise<boolean> {
-  try {
-    const res = await fetch(apiUrl("/api/health"));
-    if (!res.ok) return false;
-    const data = (await res.json()) as { status?: string };
-    return data.status === "ok";
-  } catch {
-    return false;
+async function fetchJson<T>(url: string, fallbackError: string): Promise<T> {
+  const res = await fetch(url);
+  if (!res.ok) {
+    let detail = `${fallbackError} (HTTP ${res.status})`;
+    try {
+      const body = (await res.json()) as { detail?: string };
+      if (body.detail) detail = body.detail;
+    } catch {
+      // ignore json parse error
+    }
+    throw new Error(detail);
   }
+  return (await res.json()) as T;
 }
 
 export async function searchImslp(
   query: string,
   limit = 20
 ): Promise<SearchResponse> {
-  const res = await fetch(
-    apiUrl("/api/imslp/search", { q: query, limit: String(limit) })
+  return fetchJson<SearchResponse>(
+    apiUrl("/api/imslp/search", { q: query, limit: String(limit) }),
+    "Search failed"
   );
-  if (!res.ok) {
-    let detail = `Search failed (HTTP ${res.status})`;
-    try {
-      const body = (await res.json()) as { detail?: string };
-      if (body.detail) detail = body.detail;
-    } catch {
-      // ignore json parse error
-    }
-    throw new Error(detail);
-  }
-  return (await res.json()) as SearchResponse;
 }
 
 export async function getImslpWork(
   pageTitle: string
 ): Promise<WorkDetailsResponse> {
-  const res = await fetch(apiUrl("/api/imslp/work", { page: pageTitle }));
-  if (!res.ok) {
-    let detail = `Failed to load work details (HTTP ${res.status})`;
-    try {
-      const body = (await res.json()) as { detail?: string };
-      if (body.detail) detail = body.detail;
-    } catch {
-      // ignore json parse error
-    }
-    throw new Error(detail);
-  }
-  return (await res.json()) as WorkDetailsResponse;
+  return fetchJson<WorkDetailsResponse>(
+    apiUrl("/api/imslp/work", { page: pageTitle }),
+    "Failed to load work details"
+  );
 }

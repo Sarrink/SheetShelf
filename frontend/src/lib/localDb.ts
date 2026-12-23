@@ -1,6 +1,6 @@
 import { openDB, type DBSchema, type IDBPDatabase } from "idb";
 import {
-  migrateLibraryIndex,
+  parseLibraryIndex,
   type LibraryIndex,
   type ScoreAnnotations,
 } from "../types";
@@ -46,7 +46,7 @@ const LIBRARY_KEY = "libraryIndex";
 export async function getLibraryIndex(): Promise<LibraryIndex> {
   const db = await getDb();
   const data = await db.get("meta", LIBRARY_KEY);
-  return migrateLibraryIndex(data);
+  return parseLibraryIndex(data);
 }
 
 export async function saveLibraryIndex(index: LibraryIndex): Promise<void> {

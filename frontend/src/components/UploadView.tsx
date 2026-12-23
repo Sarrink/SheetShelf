@@ -8,17 +8,27 @@ import {
   Upload,
 } from "lucide-react";
 import type { SaveEditionMetadata, SaveWorkMetadata } from "../App";
+import {
+  formatMB,
+  getBoolPref,
+  PREF_ARCHIVE_ORIGINAL,
+  PREF_OPTIMIZE_BW,
+  setBoolPref,
+} from "../lib/format";
 import { getImslpWork, searchImslp } from "../lib/imslpApi";
+import { optimizePdf } from "../lib/pdfOptimizer";
 import type { EditionItem, SearchResult, WorkItem } from "../types";
 
 interface UploadViewProps {
   works: WorkItem[];
   initialTargetWorkId?: string | null;
+  driveConnected: boolean;
   onSaveEdition: (
     workMeta: SaveWorkMetadata,
     editionMeta: SaveEditionMetadata,
     pdfBuffer: ArrayBuffer,
-    targetWorkId?: string | null
+    targetWorkId?: string | null,
+    originalBuffer?: ArrayBuffer | null
   ) => Promise<{ work: WorkItem; edition: EditionItem }>;
   onOpenEdition: (work: WorkItem, edition: EditionItem) => void;
 }
@@ -26,6 +36,7 @@ interface UploadViewProps {
 export function UploadView({
   works,
   initialTargetWorkId,
+  driveConnected,
   onSaveEdition,
   onOpenEdition,
 }: UploadViewProps) {
@@ -61,10 +72,19 @@ export function UploadView({
   const [description, setDescription] = useState("");
 
   const [saving, setSaving] = useState(false);
+  const [saveLabel, setSaveLabel] = useState("");
+  const [optimizeOnImport, setOptimizeOnImport] = useState(true);
+  const [convertToBw, setConvertToBw] = useState(() =>
+    getBoolPref(PREF_OPTIMIZE_BW)
+  );
+  const [archiveOriginal, setArchiveOriginal] = useState(() =>
+    getBoolPref(PREF_ARCHIVE_ORIGINAL)
+  );
   const [error, setError] = useState<string | null>(null);
   const [savedResult, setSavedResult] = useState<{
     work: WorkItem;
     edition: EditionItem;
+    keptVector?: boolean;
   } | null>(null);
 
   const selectedExistingWork = works.find((w) => w.id === targetWorkId) ?? null;
@@ -146,9 +166,31 @@ export function UploadView({
       return;
     }
     setSaving(true);
+    setSaveLabel("Reading...");
     setError(null);
     try {
-      const buffer = await file.arrayBuffer();
+      const rawBuffer = await file.arrayBuffer();
+      let readingBuffer = rawBuffer;
+      let didOptimize = false;
+      let keptVector = false;
+      if (optimizeOnImport) {
+        setSaveLabel("Optimizing PDF...");
+        const optimized = await optimizePdf(
+          rawBuffer,
+          { convertToBw },
+          (cur, total) => setSaveLabel(`Optimizing page ${cur} of ${total}...`)
+        );
+        readingBuffer = optimized.buffer;
+        didOptimize = true;
+        keptVector = optimized.skippedVector;
+      }
+      const originalToArchive =
+        didOptimize && !keptVector && archiveOriginal && driveConnected
+          ? rawBuffer
+          : null;
+      setSaveLabel(
+        originalToArchive ? "Saving & archiving original..." : "Saving..."
+      );
       const workMeta: SaveWorkMetadata = selectedExistingWork
         ? {
             title: selectedExistingWork.title,
@@ -189,15 +231,18 @@ export function UploadView({
           editor: editor.trim() || null,
           publisher: publisher.trim() || null,
           imslpFileId: null,
+          optimized: didOptimize || undefined,
         },
-        buffer,
-        selectedExistingWork ? selectedExistingWork.id : null
+        readingBuffer,
+        selectedExistingWork ? selectedExistingWork.id : null,
+        originalToArchive
       );
-      setSavedResult(saved);
+      setSavedResult({ ...saved, keptVector });
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to save PDF.");
     } finally {
       setSaving(false);
+      setSaveLabel("");
     }
   }
 
@@ -291,7 +336,7 @@ export function UploadView({
           </p>
           {file && (
             <p className="mt-0.5 text-xs text-slate-500">
-              {(file.size / (1024 * 1024)).toFixed(2)} MB
+              {formatMB(file.size)}
             </p>
           )}
           <input
@@ -468,6 +513,11 @@ export function UploadView({
             <span className="flex items-center gap-1.5 font-medium">
               <CheckCircle2 className="h-4 w-4" />
               Saved under "{savedResult.work.title}"!
+              {savedResult.keptVector && (
+                <span className="font-normal text-emerald-700">
+                  (vector PDF kept untouched)
+                </span>
+              )}
             </span>
             <button
               type="button"
@@ -481,13 +531,68 @@ export function UploadView({
           </div>
         )}
 
+        <div className="space-y-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2.5 text-xs text-slate-700">
+          <label className="flex cursor-pointer items-center gap-2">
+            <input
+              type="checkbox"
+              checked={optimizeOnImport}
+              onChange={(e) => setOptimizeOnImport(e.target.checked)}
+              className="accent-amber-500"
+            />
+            <span>Optimize PDF for fast reading</span>
+          </label>
+          {optimizeOnImport && (
+            <>
+              <label className="ml-5 flex cursor-pointer items-center gap-2 text-slate-600">
+                <input
+                  type="checkbox"
+                  checked={convertToBw}
+                  onChange={(e) => {
+                    const next = e.target.checked;
+                    setConvertToBw(next);
+                    setBoolPref(PREF_OPTIMIZE_BW, next);
+                  }}
+                  className="accent-amber-500"
+                />
+                <span>
+                  Convert all pages to black &amp; white (smallest file, best
+                  for scans)
+                </span>
+              </label>
+              <label
+                className={`ml-5 flex items-center gap-2 ${
+                  driveConnected
+                    ? "cursor-pointer text-slate-600"
+                    : "cursor-not-allowed text-slate-400"
+                }`}
+              >
+                <input
+                  type="checkbox"
+                  disabled={!driveConnected}
+                  checked={archiveOriginal && driveConnected}
+                  onChange={(e) => {
+                    const next = e.target.checked;
+                    setArchiveOriginal(next);
+                    setBoolPref(PREF_ARCHIVE_ORIGINAL, next);
+                  }}
+                  className="accent-indigo-600"
+                />
+                <span>
+                  Also archive original PDF to Google Drive
+                  {!driveConnected && " (connect Drive)"}
+                </span>
+              </label>
+            </>
+          )}
+        </div>
+
         <button
           type="submit"
           disabled={saving || !file}
           className="flex w-full items-center justify-center gap-2 rounded-xl bg-slate-900 px-5 py-2.5 text-sm font-medium text-white hover:bg-slate-800 disabled:opacity-50"
         >
           {saving && <Loader2 className="h-4 w-4 animate-spin" />}
-          {saving ? "Saving..." : "Save Edition to Library"}
+          {saving ? saveLabel || "Saving..." : "Save Edition to Library"}
         </button>
       </form>
     </div>

@@ -23,9 +23,8 @@ function hexToRgb(hex: string) {
 
 export async function exportAnnotatedPdf(
   pdfBuffer: ArrayBuffer,
-  annotations: ScoreAnnotations,
-  filename: string
-): Promise<void> {
+  annotations: ScoreAnnotations
+): Promise<ArrayBuffer> {
   const pdfDoc = await PDFDocument.load(pdfBuffer.slice(0));
   const font = await pdfDoc.embedFont(StandardFonts.HelveticaBold);
   const visibleLayers = new Set(
@@ -79,15 +78,5 @@ export async function exportAnnotatedPdf(
   }
 
   const bytes = await pdfDoc.save();
-  const blob = new Blob([bytes.buffer as ArrayBuffer], {
-    type: "application/pdf",
-  });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = filename.endsWith(".pdf") ? filename : `${filename}.pdf`;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 5000);
+  return bytes.buffer as ArrayBuffer;
 }

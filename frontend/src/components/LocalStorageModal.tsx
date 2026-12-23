@@ -1,4 +1,6 @@
+import { useState } from "react";
 import { Cloud, HardDrive, Trash2, X } from "lucide-react";
+import { formatMB } from "../lib/format";
 import type { EditionItem, WorkItem } from "../types";
 
 interface LocalStorageModalProps {
@@ -8,11 +10,6 @@ interface LocalStorageModalProps {
   onDeleteEdition: (work: WorkItem, edition: EditionItem) => Promise<void>;
   onClearSyncedCache: () => Promise<void>;
   onClose: () => void;
-}
-
-function formatMB(bytes: number): string {
-  const mb = bytes / (1024 * 1024);
-  return mb < 0.01 && bytes > 0 ? "< 0.01 MB" : `${mb.toFixed(2)} MB`;
 }
 
 function editionLabel(ed: EditionItem): string {
@@ -33,6 +30,7 @@ export function LocalStorageModal({
   onClearSyncedCache,
   onClose,
 }: LocalStorageModalProps) {
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const editionLookup = new Map<string, { work: WorkItem; edition: EditionItem }>();
   for (const w of works) {
     for (const e of w.editions) {
@@ -58,7 +56,7 @@ export function LocalStorageModal({
     const match = editionLookup.get(id);
     if (!match) {
       orphanEntries.push({ id, size });
-    } else if (match.edition.driveFileId) {
+    } else if (match.edition.driveFileId && !match.edition.pdfDirty) {
       syncedEntries.push({ id, size, ...match });
     } else {
       localOnlyEntries.push({ id, size, ...match });
@@ -224,26 +222,45 @@ export function LocalStorageModal({
                             .filter(Boolean)
                             .join(" · ")}
                         </p>
+                        {edition.pdfDirty && edition.driveFileId && (
+                          <p className="text-[11px] font-medium text-amber-700">
+                            Sync pending — local copy updated since last upload
+                          </p>
+                        )}
                       </div>
                       <div className="flex shrink-0 items-center gap-2">
                         <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[11px] font-medium text-amber-800">
                           {formatMB(size)}
                         </span>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            if (
-                              window.confirm(
-                                `"${work.title}" is NOT backed up to Google Drive. Permanently delete this edition from your library?`
-                              )
-                            ) {
-                              void onDeleteEdition(work, edition);
-                            }
-                          }}
-                          className="rounded-lg border border-red-200 bg-white px-2.5 py-1 text-xs font-medium text-red-600 hover:bg-red-50"
-                        >
-                          Delete from Library
-                        </button>
+                        {confirmDeleteId === id ? (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteId(null)}
+                              className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                            >
+                              Cancel
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setConfirmDeleteId(null);
+                                void onDeleteEdition(work, edition);
+                              }}
+                              className="rounded-lg bg-red-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-red-700"
+                            >
+                              Confirm Delete
+                            </button>
+                          </>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteId(id)}
+                            className="rounded-lg border border-red-200 bg-white px-2.5 py-1 text-xs font-medium text-red-600 hover:bg-red-50"
+                          >
+                            Delete from Library
+                          </button>
+                        )}
                       </div>
                     </div>
                   ))}
